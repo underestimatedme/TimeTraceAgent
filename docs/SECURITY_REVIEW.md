@@ -788,9 +788,36 @@ uses, `bypassPermissions` included). It has no effect on the computer: it only a
   malformed question (not 1–4 distinct questions with 2–4 distinct, non-empty options) is refused with the reason.
 - Work-session chat turns and runs without a worktree still deny every prompt, questions included.
 
+## Addendum 2026-12-01: verified Git version inheritance (`required_base_commit`)
+
+A task job may name the exact commit its work must build on; the completion says `verified_base_commit` only after
+the runner checked it (contract: [version-inheritance.md](version-inheritance.md); code: `timetrace/inheritance.py`).
+
+- The value is accepted only as a full lowercase commit id (40 or 64 hex): never a branch, an abbreviation or an
+  option-looking string, so it cannot change under the run or reach git as anything but an id. Anything else fails
+  the job before any spawn.
+- The runner moves only its own task worktrees (verified metadata, linked worktree of the registered repository, on
+  the task branch), never the user's checkout, and only forward: `merge --ff-only` from the exact HEAD it checked, on
+  a clean worktree with no unfinished merge/rebase/cherry-pick. Git's ancestry answer is confirmed by an independent,
+  bounded walk of hash-checked commit objects before the move. Diverged or merge-only ancestry is refused, nothing moves.
+- A resumed checkpoint is matched byte for byte first (unchanged rule); the runner's own fast-forward is written back
+  to the checkpoint at once, so a crash afterwards is not mistaken for tampering, and nothing else is ever accepted.
+- The delivery check reads commits with `git cat-file --batch` under `--no-replace-objects`, `GIT_GRAFT_FILE=/dev/null`,
+  `core.commitGraph=false` and no lazy fetch, re-hashes each commit body against its id, parses parents the way git
+  does (the lines right after `tree`) and follows first parents only. A model with write access to the shared object
+  store (Codex's sandbox grants it for `git commit`) can plant a replace ref, a commit-graph or a rewritten loose
+  object; none of them changes this answer (tests plant a replace ref, a graft and a rewritten loose object; the
+  commit-graph is never read). `result.json` only ever lands, filtered, under `result` and `artifacts`, so it cannot
+  set a top-level event field such as the proof.
+- Every refusal is a `failed` event with a Chinese reason and the next step; no proof field is sent, nothing is
+  retried automatically. *Residual risk:* the check proves ancestry, not content: a first-parent descendant can still
+  revert the base's changes. That is what review is for.
+
 ## Verification
 
 - Conversation import: `tests/test_import_parse.py`.
+
+- Version inheritance: `tests/test_version_inheritance.py` (real git repositories and worktrees).
 
 - Task pipeline: `tests/test_per_tool_parallel.py`, `tests/test_checks.py`,
   `tests/test_review_and_check.py`.

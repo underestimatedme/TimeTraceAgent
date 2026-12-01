@@ -18,8 +18,8 @@ from typing import Any, Callable, Dict
 from timetrace import __version__
 from timetrace.cloud import CloudError, LoginExpired
 from timetrace.db import HOLD_CONFIRMED, HOLD_LEGACY_REFUSED, OUTBOX_REFUSED_PAUSE_AFTER, Database
-from timetrace import (approvals, audit, checks, dev_status, folder, local_sessions, pause, quota, results,
-                       run_facts, runner_state, sync, usage, worktree)
+from timetrace import (approvals, audit, checks, dev_status, folder, inheritance, local_sessions, pause, quota,
+                       results, run_facts, runner_state, sync, usage, worktree)
 from timetrace.remote_control import RunControl
 from timetrace import approval_delivery
 from timetrace.approval_delivery import ApprovalPump
@@ -1215,6 +1215,18 @@ class Agent:
             return "job %s → %s (%s)" % (claim["job"]["id"], event_type, reason)
         return "job %s → blocked (%s)" % (claim["job"]["id"], reason)
 
+    def _inheritance_refused(self, claim, message, seq=1):
+        """A task that must inherit a version could not be brought to it before
+        the AI started (timetrace.inheritance): `failed` with the actionable
+        message. Nothing ran, nothing was moved, and a checkpoint is kept as
+        it was for the person's next step; no retry is scheduled here."""
+        job_id = claim["job"]["id"]
+        self.log("job %s: version inheritance check failed before the run; nothing started" % job_id)
+        self._report(claim, [{"seq": seq, "type": "failed", "message": message,
+                              "observed_at": self._observed_now()}])
+        self.db.update_remote_claim(job_id, "reported")
+        return "job %s → failed" % job_id
+
     def _fenced(self, job_id, plan_key, reason, note=""):
         """The lease was lost after the spawn: no event can be sent under it.
         A folder run's changes outside its output directory are logged."""
@@ -1345,6 +1357,18 @@ class Agent:
         interactive = control is not None and getattr(adapter, "interactive_runs", False) is True
         work_session = bool(job.get("work_session_id"))
         read_only = job.get("work_session_mode") == "chat"
+        # Verified version inheritance (timetrace.inheritance): read once, the
+        # same value for the start and for the delivery check. A read-only
+        # chat turn moves nothing and delivers no version.
+        required = ""
+        verified_output = ""
+        if not read_only:
+            try:
+                required = inheritance.required_base(job)
+                if required and in_folder:
+                    raise inheritance.InheritanceError(inheritance.FOLDER)
+            except inheritance.InheritanceError as exc:
+                return self._inheritance_refused(claim, str(exc))
 
         def retain_session(sid, baseline=None):
             if not (isinstance(sid, str) and SESSION_ID.fullmatch(sid)):
@@ -1461,11 +1485,22 @@ class Agent:
                             worktree.verify_metadata(checkpoint.execution_path, workspace["path"])
                             worktree.verify_branch(checkpoint.execution_path, checkpoint.branch)
                             return checkpoint.execution_path, checkpoint.branch
-                        base = job.get("input_commit") or workspace["default_branch"]
+                        # A run that must inherit a version starts from it (a new
+                        # worktree), unless Valley names the input commit itself.
+                        base = job.get("input_commit") or required or workspace["default_branch"]
+                        if required and not resuming:
+                            inheritance.require_available(workspace["path"], required)
                         prepared = self.prepare_workspace(workspace["path"], local_id, self.home, base, **extra)
+                        if required and not resuming:
+                            # A resumed run is brought to the base only after its
+                            # checkpoint has been matched (below).
+                            inheritance.ensure_base(workspace["path"], prepared[0], prepared[1], required)
                         if not resuming and (job.get("stage_iteration") or job.get("input_commit") or job.get("input_commits")):
                             commits = job.get("input_commits") or ([job["input_commit"]] if job.get("input_commit") else [])
                             workflow_input["head"] = prepare_pipeline_inputs(workspace["path"], prepared[0], commits)
+                        if required and not resuming:
+                            # The HEAD the run actually starts from, after the runner's own merges.
+                            workflow_input["head"] = inheritance.start_head(workspace["path"], prepared[0], required)
                         return prepared
                     preparation = pool.submit(prepare_git)
                 reason = ""
@@ -1506,6 +1541,32 @@ class Agent:
                             reason = "checkpoint git state changed"
                     if reason:
                         return self._blocked(claim, plan_key, reason, checkpoint)
+                    if required:
+                        # The checkpoint was matched above: its uncommitted partial
+                        # work is legitimate and is kept as long as nothing has to
+                        # move; a needed fast-forward still requires a clean worktree.
+                        _, moved = inheritance.ensure_base(workspace["path"], execution_path, prepared_branch,
+                                                           required, may_be_dirty=True)
+                        if moved:
+                            # The runner's own move is recorded at once, so a crash or
+                            # restart before the next checkpoint still matches it.
+                            checkpoint.git_head, checkpoint.dirty_paths_digest = worktree.snapshot(execution_path)
+                            self.db.save_checkpoint(checkpoint)
+                        workflow_input["head"] = inheritance.start_head(workspace["path"], execution_path, required)
+                if required:
+                    # Diffs and run facts still cover the whole delivery when Valley
+                    # names where a resumed one began; `input_head` is where this run began.
+                    named = job.get("input_head")
+                    named = named if resuming and isinstance(named, str) and inheritance.FULL_SHA.fullmatch(named) else ""
+                    if job.get("stage_iteration") and workflow_input["head"] != required:
+                        # A resumed attempt may have made partial commits. Valley carries its original starting
+                        # HEAD on the continuation. Both that origin and the checkpoint history must match.
+                        if not resuming or named != required:
+                            raise inheritance.InheritanceError("本轮的实际起点不是指定的收件版本，已停止执行。请从工作项重试。")
+                        workflow_input["head"] = required
+                    workflow_input["delivery"] = named or workflow_input["head"]
+                    # Resumed without that: only part of the delivery is between the two commits.
+                    workflow_input["delivery_partial"] = bool(resuming and not named)
 
                 if work_session and not read_only and not workflow_input["head"]:
                     workflow_input["head"] = checkpoint.git_head if resuming else worktree.head(execution_path, workspace["path"])
@@ -1552,6 +1613,9 @@ class Agent:
                     baseline = worktree.snapshot(execution_path)
                     if checkpoint and baseline != (checkpoint.git_head, checkpoint.dirty_paths_digest):
                         return self._blocked(claim, plan_key, "checkpoint git state changed", checkpoint)
+                    if required and baseline[0] != workflow_input["head"]:
+                        return self._inheritance_refused(claim, inheritance.MOVED % (
+                            inheritance.short(workflow_input["head"]), inheritance.short(baseline[0])))
                     control.persist_provider_session = lambda sid: retain_session(sid, baseline)
 
                     def run(prompt, cwd, session, log, cancel):
@@ -1725,6 +1789,10 @@ class Agent:
             if isinstance(exc, DispatchDenied):
                 return self._blocked(claim, plan_key, str(exc), checkpoint, seq=terminal_seq,
                                      observed_at=observed_end, note=note)
+            if isinstance(exc, inheritance.InheritanceError) and not spawned:
+                # The run could not be brought to the required version: nothing
+                # was started and nothing moved; a checkpoint stays as it was.
+                return self._inheritance_refused(claim, str(exc), seq=terminal_seq)
             # Invalid recovery evidence must survive for manual diagnosis.
             if resuming and not note:
                 return self._blocked(claim, plan_key, "checkpoint recovery failed: %s" % exc, checkpoint, seq=terminal_seq, observed_at=observed_end)
@@ -1767,16 +1835,26 @@ class Agent:
             self.maintain(force=True)
             return "job %s → replied" % job_id
         left_out = []
-        if result.ok and not in_folder and (job.get("stage_iteration") or work_session):
+        if result.ok and not in_folder and (job.get("stage_iteration") or work_session or required):
             try:
                 from .pipeline_inputs import committed_pipeline_output
                 workflow_output, left_out = committed_pipeline_output(workspace["path"], execution_path)
                 if work_session and left_out:
                     raise ValueError("任务副本还有未提交的文件，请在副本中提交后重试；文件已保留")
+                if required:
+                    # Before anything is uploaded or reported: the delivered commit,
+                    # read from the objects themselves, must build on the base.
+                    inheritance.verify_output(workspace["path"], required, workflow_output, prepared_branch)
+                    verified_output = workflow_output
             except Exception as exc:
-                self._report(claim, [usage.attach({"seq": 2, "type": "failed", "message": redact(str(exc))[:1000],
-                                                   "output_tail": tail_text(log_file), "observed_at": observed_end},
-                                                  result)])
+                failure = {"seq": 2, "type": "failed", "message": redact(str(exc))[:1000],
+                           "output_tail": tail_text(log_file), "observed_at": observed_end}
+                if required:
+                    self.log("job %s: delivery did not pass the version inheritance check" % job_id)
+                    if work_session and result.session_id:
+                        # The session can take a rework turn.
+                        failure["provider_session_id"] = result.session_id
+                self._report(claim, [usage.attach(failure, result)])
                 self.db.update_remote_claim(job_id, "reported")
                 return "job %s → failed" % job_id
         if result.ok:
@@ -1786,7 +1864,7 @@ class Agent:
                      "result_summary": "completed" if work_session else redact(result.output or "completed")[:1000]}
             if not work_session:
                 event["output_tail"] = tail_text(log_file)
-            if not in_folder and job.get("stage_iteration"):
+            if not in_folder and (job.get("stage_iteration") or (required and not work_session)):
                 event["input_head"] = workflow_input["head"]
                 event["output_commit"] = workflow_output
                 if left_out:
@@ -1817,7 +1895,8 @@ class Agent:
                         event["message"] += "; " + results.FILE_DROPPED_NOTE % failed
             if not in_folder and job.get("stage_iteration"):
                 from .review_artifacts import collect as collect_review
-                event["artifacts"] = collect_review(execution_path, workflow_input.get("head"), workflow_output, event.get("artifacts") or [])
+                event["artifacts"] = collect_review(execution_path, workflow_input.get("delivery") or workflow_input.get("head"),
+                                                    workflow_output, event.get("artifacts") or [])
                 from .app_preview import collect as collect_app, MARKER as PREVIEW_MARKER
                 bundle, diagnostic = collect_app(execution_path, workflow_output)
                 if bundle:
@@ -1886,17 +1965,31 @@ class Agent:
                 base = workflow_input["head"]
                 commit = workflow_output
                 event.update(input_head=base, output_commit=commit)
-                changed = worktree.diff_stat(workspace["path"], base, commit)
+                changed = worktree.diff_stat(workspace["path"], workflow_input.get("delivery") or base, commit)
                 if changed:
                     artifact = {"kind": "doc", "ref": "review/git-changes.txt", "commit_sha": commit,
                                 "content": changed}
                     others = [a for a in event.get("artifacts", []) if a.get("ref") != artifact["ref"]]
                     event["artifacts"] = [artifact] + others[:17]
+        event.pop(inheritance.PROOF_FIELD, None)
+        if required and outcome == "awaiting_review":
+            if not in_folder and verified_output and event.get("output_commit") == verified_output:
+                # Only now, after the check above passed for exactly this commit.
+                event[inheritance.PROOF_FIELD] = required
+            else:
+                self.log("job %s: completion without a verified version inheritance refused" % job_id)
+                outcome = "failed"
+                event = {"seq": 2, "type": "failed", "message": inheritance.NO_PROOF}
         if outcome == "awaiting_review":
             # A work session resumed without an input commit from Valley starts from the checkpoint's: its changes
             # would be only part of the delivery, so it reports none.
-            self._attach_run_facts(event, result, workspace["path"], left_out, resuming,
-                                   changes_partial=bool(work_session and resuming and not job.get("input_head")))
+            if required:
+                self._attach_run_facts(event, result, workspace["path"], left_out, resuming,
+                                       changes_partial=workflow_input.get("delivery_partial", False),
+                                       diff_base=workflow_input.get("delivery"))
+            else:
+                self._attach_run_facts(event, result, workspace["path"], left_out, resuming,
+                                       changes_partial=bool(work_session and resuming and not job.get("input_head")))
         event["observed_at"] = observed_end
         self._report(claim, [usage.attach(event, result)])
         self.db.update_remote_claim(job_id, "reported")
@@ -1905,15 +1998,17 @@ class Agent:
         return "job %s → %s" % (job_id, outcome)
 
     @staticmethod
-    def _attach_run_facts(event, result, repo, left_out, resuming, changes_partial=False) -> None:
+    def _attach_run_facts(event, result, repo, left_out, resuming, changes_partial=False, diff_base=None) -> None:
         """`event["run_facts"]`: what the computer itself saw this run do (timetrace.run_facts), beside the AI's own
         report. Commands come from the tool's stream; a run resumed from a checkpoint saw only the commands after it
         resumed, so its facts say `resumed`. Changes come from git between the input and output commits the event
-        names, the whole delivery under review, resumed or not. Never a reason for the completion to fail."""
+        names, the whole delivery under review, resumed or not (`diff_base`: where that delivery began, when it is not
+        the event's `input_head`). Never a reason for the completion to fail."""
         try:
             changes = None
-            if event.get("input_head") and event.get("output_commit") and not changes_partial:
-                changes = worktree.diff_numbers(repo, event["input_head"], event["output_commit"])
+            base = diff_base or event.get("input_head")
+            if base and event.get("output_commit") and not changes_partial:
+                changes = worktree.diff_numbers(repo, base, event["output_commit"])
                 if changes is not None:
                     changes["left_out"] = min(len(left_out or []), run_facts.MAX_COUNT)
             facts = run_facts.build(getattr(result, "commands", None), changes)
