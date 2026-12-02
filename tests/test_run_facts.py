@@ -300,7 +300,8 @@ class CodexCommandsTest(unittest.TestCase):
                                                                "command": "pytest", "status": "in_progress"}})]
         self.assertEqual(counted("codex_exec", output), {
             "commands": {"ran": 3, "failed": 2},
-            "tests": {"ran": 3, "failed": 2, "last": "failed", "tools": ["pytest", "go test"]}})
+            "tests": {"ran": 3, "failed": 2, "last": "failed", "tools": ["pytest", "go test"],
+                      "exits": [{"tool": "pytest", "zero": 1, "nonzero": 1}, {"tool": "go test", "zero": 0, "nonzero": 1}]}})
 
     def test_adapter_reports_commands(self):
         fixture = lines("codex_exec_commands.jsonl")
@@ -339,7 +340,8 @@ class CodexCommandsTest(unittest.TestCase):
             {"id": "2", "type": "commandExecution", "command": "npm test", "exitCode": 0, "status": "completed"}]})
         self.assertEqual(turn.commands.total(), {
             "commands": {"ran": 2, "failed": 1},
-            "tests": {"ran": 2, "failed": 1, "last": "passed", "tools": ["npm test"]}})
+            "tests": {"ran": 2, "failed": 1, "last": "passed", "tools": ["npm test"],
+                      "exits": [{"tool": "npm test", "zero": 1, "nonzero": 1}]}})
 
 
 def git(repo, *args):
@@ -451,3 +453,39 @@ class TerminalEventRunFactsTest(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+class CodexTestExitEvidence(unittest.TestCase):
+    def test_separate_frontend_and_backend_exit_codes_are_kept_without_paths_or_output(self):
+        output = [item("a", "/bin/zsh -lc 'node tests/test_frontend.mjs'", 0, output="private stdout"),
+                  item("a", "/bin/zsh -lc 'node tests/test_frontend.mjs'", 0),
+                  item("b", "/bin/zsh -lc 'python3 -m unittest test_server'", 2, "failed"),
+                  item("c", "node --test ui/table.test.js", 1, "failed"),
+                  item("d", "python3 -m unittest test_server", 0, output="Ran 4 tests in 0.010s\n\nOK")]
+        facts = counted("codex_exec", output)
+        self.assertEqual(facts["tests"]["exits"], [
+            {"tool": "node test script", "zero": 1, "nonzero": 1},
+            {"tool": "unittest", "zero": 1, "nonzero": 1}])
+        for private in ("test_frontend", "test_server", "table.test", "stdout", "item_", "Ran 4"):
+            self.assertNotIn(private, json.dumps(facts))
+        turn = run_facts.Commands("codex_app_server")
+        turn.app_server_item({"type":"commandExecution","status":"completed","id":"app", "command":"node test_frontend.mjs","exitCode":0})
+        self.assertEqual(turn.total()["tests"]["exits"], [{"tool":"node test script","zero":1,"nonzero":0}])
+
+    def test_no_exit_of_another_command_or_unconfirmed_result_is_assigned(self):
+        commands = ["node server.mjs", "node -e 'console.log(1)'", "node --check test_frontend.mjs",
+                    "node --test --help", "node app.mjs test_frontend.mjs", "python3 -m unittest test_server | cat",
+                    "node test_frontend.mjs && python3 -m unittest test_server", "false && node test_frontend.mjs",
+                    "printf passed; node test_frontend.mjs", "node test_frontend.mjs > /no/such/dir/log",
+                    "/bin/zsh -lc 'node test_frontend.mjs || true'", "env node test_frontend.mjs",
+                    "node test_frontend.mjs &", "node test_frontend.mjs; true", "node --version test_frontend.mjs"]
+        output = [item(str(i), cmd, 1, "failed") for i, cmd in enumerate(commands)]
+        output += [item("no-code","node test_frontend.mjs",None), item("bool","node test_frontend.mjs",False),
+                   item(None,"node test_frontend.mjs",0), item("denied","node test_frontend.mjs",0,"declined"),
+                   item("contradiction","node test_frontend.mjs",0,"failed")]
+        self.assertNotIn("exits", counted("codex_exec", output)["tests"])
+        for command in commands[:5]:
+            self.assertIsNone(run_facts.test_tool(command),command)
+
+    def test_contradictory_terminal_exits_for_one_item_are_not_proof(self):
+        self.assertIsNone(counted("codex_exec",[item("same","node test_frontend.mjs",0),
+                                               item("same","node test_frontend.mjs",1,"failed")]))

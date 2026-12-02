@@ -20,6 +20,7 @@ never zeros: "no tests ran" is only ever said about a run whose every command th
 """
 import json
 import re
+import shlex
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 VERSION = 1
@@ -30,7 +31,7 @@ TOOLS_MAX = 8
 TEST_TOOLS = ("pytest", "unittest", "go test", "cargo test", "npm test", "pnpm test", "yarn test", "bun test",
               "vitest", "jest", "mocha", "ava", "playwright", "xcodebuild test", "swift test", "gradle test",
               "mvn test", "make test", "tox", "nox", "rspec", "phpunit", "ctest", "bats", "dotnet test",
-              "deno test", "mix test")
+              "deno test", "mix test", "node test script")
 
 _SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish"}
 _STANDALONE = {"vitest": "vitest", "jest": "jest", "mocha": "mocha", "ava": "ava", "tox": "tox", "nox": "nox",
@@ -455,6 +456,14 @@ def _python_tool(words: List[str]) -> Optional[str]:
 
 def _tool_of(name: str, words: List[str], depth: int):
     rest = words[1:]
+    if name == "node":
+        # A directly named test entry point, with or without Node's native runner.
+        args = rest[1:] if rest[:1] == ["--test"] else rest
+        if len(args) == 1 and not args[0].startswith("-") and re.fullmatch(
+                r"(?:test_[A-Za-z0-9][A-Za-z0-9_.-]*|[A-Za-z0-9][A-Za-z0-9_.-]*\.test)\.(?:mjs|cjs|js)",
+                args[0].rsplit("/", 1)[-1]):
+            return "node test script"
+        return None
     if name in _STANDALONE:
         return _STANDALONE[name]
     if re.fullmatch(r"python[0-9.]*", name):
@@ -516,6 +525,27 @@ def _tool_of(name: str, words: List[str], depth: int):
     return None
 
 
+def _isolated_test(command: Any) -> Optional[str]:
+    """A single literal test invocation whose own exit can be attributed to its tool.
+    Codex wraps terminal commands in a login shell. Operators, substitutions, redirects,
+    arbitrary wrappers, and environment setup can change which process produced the exit.
+    """
+    if not isinstance(command, str):
+        return None
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return None
+    if len(words) == 3 and words[0].rsplit("/", 1)[-1] in ("sh", "bash", "zsh") and words[1] in ("-c", "-lc"):
+        command = words[2]
+    if not re.fullmatch(r"[A-Za-z0-9./_:=+-]+(?:[ \t]+[A-Za-z0-9./_:=+-]+)*", command.strip()):
+        return None
+    words = command.split()
+    name = words[0].rsplit("/", 1)[-1]
+    tool = _tool_of(name, words, 0)
+    return tool if isinstance(tool, str) and _runs_tests(tool, words) else None
+
+
 # ---- counting a run's commands ----------------------------------------------------------------------------------------
 
 class Commands:
@@ -531,9 +561,10 @@ class Commands:
         self.tests_failed = 0
         self.last_test = ""
         self.tools: List[str] = []
+        self.exits: Dict[str, Dict[str, int]] = {}
         self.broken = False
         self.pending: Dict[str, Any] = {}
-        self.counted = set()
+        self.counted: Dict[Any, Optional[int]] = {}
 
     # ---- input ------------------------------------------------------------------------------------------------------
 
@@ -599,30 +630,41 @@ class Commands:
     def _codex_item(self, item: Any, kind: str, exit_key: str) -> None:
         if not isinstance(item, dict) or item.get("type") != kind:
             return
-        item_id = item.get("id")
-        if item_id is not None:
-            if item_id in self.counted:
-                return
-            self.counted.add(item_id)
         status = item.get("status")
         if status in ("declined", "in_progress", "inProgress"):
             return
+        item_id = item.get("id")
         code = item.get(exit_key)
-        failed = status == "failed" or (isinstance(code, int) and not isinstance(code, bool) and code != 0)
+        numeric = code if type(code) is int else None
+        if item_id is not None:
+            if item_id in self.counted:
+                previous = self.counted[item_id]
+                if numeric is not None and previous is not None and numeric != previous:
+                    self.broken = True
+                return
+            self.counted[item_id] = numeric
+        failed = status == "failed" or (numeric is not None and numeric != 0)
         output = item.get("aggregated_output" if kind == "command_execution" else "aggregatedOutput")
-        self._record(item.get("command"), failed, output if isinstance(output, str) else "")
+        command = item.get("command")
+        exit_tool = None
+        if isinstance(item_id, str) and item_id and type(code) is int and (status == "completed" or (status == "failed" and code != 0)):
+            exit_tool = _isolated_test(command)
+        self._record(command, failed, output if isinstance(output, str) else "", exit_tool)
 
-    def _record(self, command: Any, failed: bool, output: str = "") -> None:
+    def _record(self, command: Any, failed: bool, output: str = "", exit_tool: Optional[str] = None) -> None:
         self.ran += 1
         self.failed += bool(failed)
         found = classify(command)
         if found:
             tool, own, clean = found
             self.tests_ran += 1
+            if tool == "node test script":
+                # Scripts can succeed silently. Only an attributable process exit proves their outcome.
+                own = exit_tool == tool
             if own and failed:
                 self.tests_failed += 1
                 self.last_test = "failed"
-            elif clean and _PASSED[tool].search(output[-OUTPUT_SCAN_CHARS:]):
+            elif (tool == "node test script" and own) or (clean and tool in _PASSED and _PASSED[tool].search(output[-OUTPUT_SCAN_CHARS:])):
                 self.last_test = "passed"
             else:
                 # Something else in the command could have set its exit status, or its output shows no test runner's
@@ -630,6 +672,9 @@ class Commands:
                 self.last_test = "unknown"
             if tool not in self.tools and len(self.tools) < TOOLS_MAX:
                 self.tools.append(tool)
+            if tool == exit_tool and tool in self.tools:
+                counts = self.exits.setdefault(tool, {"zero": 0, "nonzero": 0})
+                counts["nonzero" if failed else "zero"] += 1
 
     # ---- output -----------------------------------------------------------------------------------------------------
 
@@ -643,6 +688,8 @@ class Commands:
         if self.tests_ran:
             tests["last"] = self.last_test
             tests["tools"] = list(self.tools)
+            if self.exits and self.tests_ran <= MAX_COUNT:
+                tests["exits"] = [dict(tool=tool, **counts) for tool, counts in self.exits.items()]
         return {"commands": {"ran": min(self.ran, MAX_COUNT), "failed": min(self.failed, MAX_COUNT)}, "tests": tests}
 
 
