@@ -1596,7 +1596,8 @@ class Agent:
                 # A fresh run never inherits an earlier run's result.json.
                 if not read_only:
                     results.prepare_out_dir(execution_path, fresh=work_session or not resuming)
-                extra_kw = {"control": control} if interactive else {}
+                reports_reconnects = control is not None and getattr(adapter, "reports_reconnects", False) is True
+                extra_kw = {"control": control} if interactive or reports_reconnects else {}
                 mcp = self._mcp_access(claim, adapter, in_folder or read_only)
                 def turn_kw():
                     """What a turn is started with: the MCP access only while it has time left (a follow-up may come long after the claim)."""
@@ -1684,6 +1685,8 @@ class Agent:
                         enforce_spawn_authority(cancel_event)
                         spawned = True
                         observed_start = self._observed_now()
+                        if reports_reconnects and not work_session:
+                            control.observe_from_start(observed_start, self._observed_now)
                         adapter_entered.set()
                         try:
                             if work_session:
