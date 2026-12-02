@@ -306,6 +306,29 @@ def build_folder_cmd(cfg: Dict[str, Any], prompt: str, cwd: str, resume: Optiona
     return cmd
 
 
+_RECONNECT = re.compile(r"Reconnecting\.\.\. ([1-9][0-9]?)/([1-9][0-9]?)(?: \(([^\r\n]*)\))?")
+_CAPACITY_REASONS = {
+    "Selected model is at capacity.",
+    "Selected model is at capacity. Please try a different model.",
+}
+
+
+def _reconnect(event):
+    """Recognize the Codex exec protocol notice. Never return provider text."""
+    if event.get("type") != "error":
+        return None
+    message = event.get("message")
+    if not isinstance(message, str):
+        return None
+    match = _RECONNECT.fullmatch(message)
+    if not match:
+        return None
+    current, maximum = int(match[1]), int(match[2])
+    if current > maximum:
+        return None
+    return current, maximum, match[3] in _CAPACITY_REASONS
+
+
 def parse_exec(lines: List[str], model: str = "", start: Optional[usage.Totals] = usage.ZERO) -> RunResult:
     """`codex exec --json` lines → RunResult. `turn.completed.usage` is the thread's running total (Codex sets it from
     the last token-usage update, whose `total` includes what a resumed thread had saved), so the run used the last one
@@ -333,6 +356,8 @@ def parse_exec(lines: List[str], model: str = "", start: Optional[usage.Totals] 
         elif t == "turn.completed":
             saw_turn_completed = True
         elif t in ("error", "turn.failed"):
+            if _reconnect(msg):
+                continue
             saw_failure = True
             err = msg.get("error") if isinstance(msg.get("error"), dict) else msg
             text = str((err or {}).get("message") or "")
@@ -351,22 +376,30 @@ def parse_exec(lines: List[str], model: str = "", start: Optional[usage.Totals] 
 
 
 class ThreadWatch:
-    """The thread id of the first `thread.started` event, kept as the stream is read. run_streaming returns only the
+    """Keep the first thread ID and deliver explicit retries while the stream is live. run_streaming returns only the
     last MAX_CAPTURED_LINES lines, so a long run (or a long failure) would otherwise lose the one line that says which
     session it was: a new thread has no other source for its id, and without it the Runner cannot tell its own run
     from a session the person ran (timetrace.local_sessions)."""
 
-    def __init__(self):
+    def __init__(self, control=None):
         self.thread_id = None
+        self.control = control
 
     def __call__(self, line: str) -> None:
-        if self.thread_id is not None or '"thread.started"' not in line:
+        if (self.thread_id is not None or '"thread.started"' not in line) and (
+                self.control is None or "Reconnecting..." not in line):
             return
         try:
             msg = json.loads(line.strip())
         except ValueError:
             return
-        if isinstance(msg, dict) and msg.get("type") == "thread.started":
+        if not isinstance(msg, dict):
+            return
+        if self.control is not None and msg.get("type") == "error":
+            retry = _reconnect(msg)
+            if retry:
+                self.control.codex_reconnecting(*retry)
+        if self.thread_id is None and msg.get("type") == "thread.started":
             thread_id = msg.get("thread_id")
             if isinstance(thread_id, str) and thread_id.strip():
                 self.thread_id = thread_id.strip()
@@ -509,6 +542,7 @@ class CodexAdapter(ToolAdapter):
     adapter_version = "codex-cli/work-sessions-1"
     # Execution runs in a worktree take the job's TimeTrace MCP access (`mcp=`).
     supports_mcp = True
+    reports_reconnects = True
 
     def __init__(self, cfg: Dict[str, Any], billing=None):
         self.cfg = cfg
@@ -572,14 +606,14 @@ class CodexAdapter(ToolAdapter):
             return []
 
     def _masked_run(self, cmd: List[str], cwd: str, log_file: str, cancel_event, mcp: Optional[McpAccess],
-                    resume: Optional[str] = None) -> RunResult:
+                    resume: Optional[str] = None, control=None) -> RunResult:
         """One execution run. Codex writes its final answer to the `-o` file itself, outside the streams that are masked
         as they are read, so that file is masked once the run is over however it ended (finished, failed, cancelled, an
         exception): a token the model repeated is never left in it."""
         with masking([mcp.token] if mcp is not None else []):
             try:
                 return self._run(cmd, cwd, log_file, cancel_event, env=mcp.env() if mcp is not None else None,
-                                 resume=resume)
+                                 resume=resume, control=control)
             finally:
                 mask_file(log_file + ".last.md")
 
@@ -628,28 +662,28 @@ class CodexAdapter(ToolAdapter):
             return turn.run(prompt, session_id if resuming else None, params, log_file)
 
     def start(self, prompt: str, cwd: str, session_id: str, log_file: str, cancel_event=None,
-              mcp: Optional[McpAccess] = None) -> RunResult:
+              mcp: Optional[McpAccess] = None, control=None) -> RunResult:
         cmd = build_cmd(self.cfg, prompt, cwd, last_msg_file=log_file + ".last.md",
                         add_dirs=self._writable_extras(cwd), mcp=mcp)
-        return self._masked_run(cmd, cwd, log_file, cancel_event, mcp)
+        return self._masked_run(cmd, cwd, log_file, cancel_event, mcp, control=control)
 
     def resume(self, prompt: str, cwd: str, session_id: str, log_file: str, cancel_event=None,
-               mcp: Optional[McpAccess] = None) -> RunResult:
+               mcp: Optional[McpAccess] = None, control=None) -> RunResult:
         cmd = build_cmd(self.cfg, prompt, cwd, resume=session_id,
                         last_msg_file=log_file + ".last.md", add_dirs=self._writable_extras(cwd), mcp=mcp)
-        res = self._masked_run(cmd, cwd, log_file, cancel_event, mcp, resume=session_id)
+        res = self._masked_run(cmd, cwd, log_file, cancel_event, mcp, resume=session_id, control=control)
         res.session_id = res.session_id or session_id
         return res
 
     def start_folder(self, prompt: str, cwd: str, workspace: str, session_id: str, log_file: str,
-                     cancel_event=None) -> RunResult:
+                     cancel_event=None, control=None) -> RunResult:
         cmd = build_folder_cmd(self.cfg, prompt, cwd, last_msg_file=log_file + ".last.md")
-        return self._run(cmd, cwd, log_file, cancel_event)
+        return self._run(cmd, cwd, log_file, cancel_event, control=control)
 
     def resume_folder(self, prompt: str, cwd: str, workspace: str, session_id: str, log_file: str,
-                      cancel_event=None) -> RunResult:
+                      cancel_event=None, control=None) -> RunResult:
         cmd = build_folder_cmd(self.cfg, prompt, cwd, resume=session_id, last_msg_file=log_file + ".last.md")
-        res = self._run(cmd, cwd, log_file, cancel_event, resume=session_id)
+        res = self._run(cmd, cwd, log_file, cancel_event, resume=session_id, control=control)
         res.session_id = res.session_id or session_id
         return res
 
@@ -694,14 +728,14 @@ class CodexAdapter(ToolAdapter):
         return res
 
     def _run(self, cmd: List[str], cwd: str, log_file: str, cancel_event=None,
-             env: Optional[Dict[str, str]] = None, resume: Optional[str] = None) -> RunResult:
+             env: Optional[Dict[str, str]] = None, resume: Optional[str] = None, control=None) -> RunResult:
         """`resume`: the thread a resumed run continues; its saved token totals are read first, so the run reports
         only what it used itself."""
         try:
             start = thread_totals(resume) if resume else usage.ZERO
         except Exception:
             start = None  # never a reason for a run to fail: it only reports no usage
-        watch = ThreadWatch()
+        watch = ThreadWatch(control)
         # The lines handed back are only the last ones: what the run used is kept from every line as it is read.
         tokens = usage.CodexTokens(start, str(self.cfg.get("model") or ""))
         commands = run_facts.Commands("codex_exec")

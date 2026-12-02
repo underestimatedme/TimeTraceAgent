@@ -56,6 +56,7 @@ class RunControl:
         # request_id -> when the Runner asked (monotonic): the Agent logs how long a request waited to be queued.
         self.emitted_at: Dict[str, float] = {}
         self._seen_controls = set()
+        self._codex_retries = set()
         self._queued: List[Tuple[str, str]] = []
         self._send: Optional[Callable[[str], bool]] = None
         self._finished = False
@@ -109,6 +110,27 @@ class RunControl:
         self._events.append(event)
         self.wakeup.set()
         self.pending.set()
+
+    def observe_from_start(self, started_at: str, clock: Callable[[], str]) -> None:
+        """Timestamp live events when observed, even if they are drained after exit."""
+        with self._cond:
+            self._observe = clock
+            # Controls already waiting when execution starts are first reported with that start.
+            for event in self._events:
+                event.setdefault("observed_at", started_at)
+
+    def codex_reconnecting(self, current: int, maximum: int, at_capacity: bool) -> None:
+        """Send at most five distinct retry notices per attempt, including resumed turns."""
+        with self._cond:
+            key = (current, maximum)
+            if (self._finished or self.cancel_event.is_set() or key in self._codex_retries
+                    or len(self._codex_retries) >= 5):
+                return
+            self._codex_retries.add(key)
+            message = "Codex 正在重新连接上游服务（%d/%d）" % key
+            if at_capacity:
+                message += "，当前所选模型容量已满"
+            self._emit({"type": "running", "message": message + "。"})
 
     def _ack(self, control_id: str, status: str, message: str = "") -> None:
         self._emit({"type": "control_applied", "control_id": control_id, "status": status, "message": message})
