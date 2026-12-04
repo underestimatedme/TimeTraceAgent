@@ -95,6 +95,11 @@ MOVED = ("任务副本在准备好之后、AI 启动之前被改动了（起点�
 NO_OUTPUT = "无法确定交付的提交，不能核验版本继承。请在任务副本中提交改动后重试。"
 UNCHANGED = ("这次运行没有在要求继承的版本 %s 之上产生新的提交（交付的版本就是它本身），不能作为继承它的新成果。"
              "请让 AI 在任务副本中完成改动并提交后重试。")
+# The same refusal when the run's own result.json, read and checked by results.reported_blocked, says it was blocked.
+# Fixed words: the run's own account (free text) is not relayed, and no reason is guessed for it.
+UNCHANGED_BLOCKED = ("AI 主动报告这一步受阻（结构化结果 report.verdict = blocked），没有在要求继承的版本 %s 之上产生新的提交"
+                     "（交付的版本仍是它本身），所以没有可验收的新成果。受阻原因请查看执行日志（电脑端未核验），"
+                     "检查依赖或运行环境后重试。")
 WRONG_BASE = ("交付的提交 %s 不是在要求继承的版本 %s 之上开发的：沿第一父提交找不到该版本，不能作为继承它的成果。"
               "改动保留在任务分支 %s；请让 AI 基于 %s 重新完成并提交（不要切换或重置到其他版本）。")
 LAUNDERED = ("交付的提交 %s 只是把要求继承的版本 %s 合并了进来，实际是在其他版本上开发的"
@@ -106,6 +111,11 @@ NO_PROOF = "版本继承没有核验成功，不能交付。请重试。"
 class InheritanceError(ValueError):
     """Why the run cannot start or its delivery cannot be accepted: Chinese,
     with what the person can do about it."""
+
+
+class Unchanged(InheritanceError):
+    """The delivery is the required version itself: the run made no new
+    commit on top of it."""
 
 
 def short(sha: str) -> str:
@@ -418,7 +428,7 @@ def verify_output(repo: str, required: str, output: str, branch: str = "") -> No
         if not objects.commit(output):
             raise InheritanceError(UNREADABLE % short(output))
         if output == required:
-            raise InheritanceError(UNCHANGED % short(required))
+            raise Unchanged(UNCHANGED % short(required))
         if objects.first_parent_reaches(output, required):
             return
     if _is_ancestor(repo, required, output):

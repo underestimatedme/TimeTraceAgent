@@ -1892,10 +1892,18 @@ class Agent:
                     inheritance.verify_output(workspace["path"], required, workflow_output, prepared_branch)
                     verified_output = workflow_output
             except Exception as exc:
-                failure = {"seq": 2, "type": "failed", "message": redact(str(exc))[:1000],
+                message = str(exc)
+                # No new commit on the required version, and the run's own result.json says it was blocked: still the
+                # same refusal, in fixed words that say so. Only the checked verdict is used, none of the run's text.
+                reported_blocked = (bool(required) and isinstance(exc, inheritance.Unchanged)
+                                    and results.reported_blocked(execution_path))
+                if reported_blocked:
+                    message = inheritance.UNCHANGED_BLOCKED % inheritance.short(required)
+                failure = {"seq": 2, "type": "failed", "message": redact(message)[:1000],
                            "output_tail": tail_text(log_file), "observed_at": observed_end}
                 if required:
-                    self.log("job %s: delivery did not pass the version inheritance check" % job_id)
+                    self.log("job %s: delivery did not pass the version inheritance check%s"
+                             % (job_id, " (no new commit; the run reported itself blocked)" if reported_blocked else ""))
                     if work_session and result.session_id:
                         # The session can take a rework turn.
                         failure["provider_session_id"] = result.session_id

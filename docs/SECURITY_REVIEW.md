@@ -815,6 +815,12 @@ the runner checked it (contract: [version-inheritance.md](version-inheritance.md
 - Every refusal is a `failed` event with a Chinese reason and the next step; no proof field is sent, nothing is
   retried automatically. *Residual risk:* the check proves ancestry, not content: a first-parent descendant can still
   revert the base's changes. That is what review is for.
+- When the delivery is the required version itself (`inheritance.Unchanged`), the refusal reads the run's own
+  `result.json` through `results.reported_blocked`: `collect`'s bounded, no-symlink read and validation, with no
+  declared file opened (`read_docs=False`). A valid report with verdict `blocked` only swaps the refusal's `message`
+  for fixed text (the AI reported itself blocked; no new commit; see the execution log). None of the report's text,
+  no artifact and no `result` is added to the `failed` event; the event type, the missing proof and every other
+  refusal are unchanged. The verdict is the model's own claim; the text says the computer did not verify the reason.
 
 ## Verification
 

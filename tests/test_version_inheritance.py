@@ -35,6 +35,20 @@ def short(sha):
     return sha[:12]
 
 
+def write_result(cwd, value):
+    """The run's own `.timetrace/out/result.json` (a str is written as it is)."""
+    out = Path(cwd) / ".timetrace" / "out"
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "result.json").write_text(value if isinstance(value, str) else json.dumps(value))
+
+
+# What a provider wrote when its dependencies could not be installed: text that must never be relayed.
+BLOCKED_SUMMARY = "npm install failed: getaddrinfo ENOTFOUND registry.npmjs.org in /Users/someone/private/worktree"
+BLOCKED = {"report": {"verdict": "blocked", "summary": BLOCKED_SUMMARY, "unfinished": ["run the frontend tests"],
+                      "review_focus": ["package.json"]},
+           "artifacts": [{"kind": "doc", "ref": "NOTES.md"}, {"kind": "link", "ref": "https://example.invalid/log"}]}
+
+
 class Script(Adapter):
     """Each run does the next step in the worktree (`step(Path(cwd))`), then
     returns the step's RunResult or a plain success."""
@@ -252,8 +266,9 @@ class ModuleTest(History):
         inheritance.verify_output(str(self.repo), self.v, many)
 
     def test_unchanged_output_is_not_a_new_version(self):
-        with self.assertRaises(inheritance.InheritanceError) as raised:
+        with self.assertRaises(inheritance.Unchanged) as raised:
             inheritance.verify_output(str(self.repo), self.v, self.v)
+        self.assertIsInstance(raised.exception, inheritance.InheritanceError)
         self.assertIn("没有", str(raised.exception))
 
     def test_older_or_unrelated_output_is_refused(self):
@@ -261,6 +276,7 @@ class ModuleTest(History):
             with self.assertRaises(inheritance.InheritanceError) as raised:
                 inheritance.verify_output(str(self.repo), self.v, output)
             self.assertIn("第一父", str(raised.exception))
+            self.assertNotIsInstance(raised.exception, inheritance.Unchanged)
 
     def test_wrong_base_merge_cannot_launder_ancestry(self):
         path, _ = self.worktree(self.i0)
@@ -361,6 +377,102 @@ class TaskJobTest(History):
         self.assertEqual(outcome, "job j1 → failed")
         self.assert_refused(self.terminal(cloud), "没有", short(self.v))
         self.assert_no_proof_anywhere(cloud)
+
+    def test_unchanged_run_that_reported_itself_blocked_says_so_and_still_fails(self):
+        # Codex started at the right version, could not install the test dependencies, exited normally and wrote a
+        # blocked report: no new commit, so still no delivery. The refusal now says the AI reported itself blocked.
+        def blocked(cwd):
+            (cwd / "NOTES.md").write_text("scratch the AI wrote\n")  # untracked: not part of any delivery
+            write_result(cwd, BLOCKED)
+        lines = []
+        cloud = QueueCloud([task("j1", required_base_commit=self.v)])
+        outcome = self.agent(cloud, Script(blocked), log=lines.append).run_once()
+        self.assertEqual(outcome, "job j1 → failed")
+        event = self.terminal(cloud)
+        self.assert_refused(event, "主动报告", "受阻", "没有", "新的提交", short(self.v), "执行日志")
+        self.assertEqual(event["message"], inheritance.UNCHANGED_BLOCKED % short(self.v))
+        self.assertNotIn(inheritance.UNCHANGED % short(self.v), event["message"])
+        self.assert_no_proof_anywhere(cloud)
+        # Only the checked verdict changed the words: none of the run's own text, no result, no artifact.
+        for key in ("result", "artifacts", "result_invalid", "run_facts", "branch"):
+            self.assertNotIn(key, event)
+        sent = json.dumps(self.events(cloud), ensure_ascii=False)
+        for text in (BLOCKED_SUMMARY, "/Users/someone", "run the frontend tests", "package.json", "NOTES.md",
+                     "example.invalid", str(self.d)):
+            self.assertNotIn(text, sent)
+        self.assertIn("job j1: delivery did not pass the version inheritance check "
+                      "(no new commit; the run reported itself blocked)", lines)
+        # The required version itself never became a delivery, and the user's checkout did not move.
+        self.assertEqual(git("rev-parse", "HEAD", cwd=self.repo), self.later)
+
+    def test_unchanged_run_without_a_checked_blocked_report_keeps_the_old_refusal(self):
+        outside = self.d / "outside.json"
+        outside.write_text(json.dumps(BLOCKED))
+        cases = {
+            "no result.json": None,
+            "no report": {"artifacts": []},
+            "needs_review": {"report": {"verdict": "needs_review", "summary": "x"}},
+            "success": {"report": {"verdict": "success"}},
+            "unknown verdict": {"report": {"verdict": "stuck"}},
+            "verdict not text": {"report": {"verdict": ["blocked"]}},
+            "report part of the wrong type": {"report": {"verdict": "blocked", "unfinished": "x"}},
+            "blocked only in free text": {"report": {"verdict": "needs_review", "summary": "blocked"}, "verdict": "blocked"},
+            "not JSON": "{\"report\": {\"verdict\": \"blocked\"",
+            "invalid result (bad subtasks)": dict(BLOCKED, subtasks="not a list"),
+            "too large": json.dumps(dict(BLOCKED, pad="x" * (64 * 1024))),
+            "symlink": "symlink",
+        }
+        for n, (name, value) in enumerate(cases.items()):
+            with self.subTest(case=name):
+                def step(cwd, value=value):
+                    if value == "symlink":
+                        (cwd / ".timetrace" / "out").mkdir(parents=True, exist_ok=True)
+                        os.symlink(str(outside), str(cwd / ".timetrace" / "out" / "result.json"))
+                    elif value is not None:
+                        write_result(cwd, value)
+                job_id = "keep-%d" % n
+                outcome, cloud = self.run_job(Script(step), id=job_id, required_base_commit=self.v)
+                self.assertEqual(outcome, "job %s → failed" % job_id)
+                event = self.terminal(cloud, job_id)
+                self.assert_refused(event)
+                self.assertEqual(event["message"], inheritance.UNCHANGED % short(self.v))
+                self.assert_no_proof_anywhere(cloud, job_id)
+
+    def test_a_blocked_report_never_changes_the_other_refusals_or_a_verified_delivery(self):
+        def wrong(cwd):
+            git("reset", "-q", "--hard", self.i0, cwd=cwd)
+            commit(cwd, "wrong.txt", "old base\n")
+            write_result(cwd, BLOCKED)
+
+        def launder(cwd):
+            wrong(cwd)
+            git(*AUTHOR, "merge", "--no-ff", "-q", "-m", "make it look inherited", self.v, cwd=cwd)
+
+        def uncommitted(cwd):
+            (cwd / "base.txt").write_text("edited, never committed\n")
+            write_result(cwd, BLOCKED)
+
+        for job_id, step, phrases in (("wrong", wrong, ("第一父",)), ("launder", launder, ("合并",)),
+                                      ("uncommitted", uncommitted, ("未提交",))):
+            with self.subTest(case=job_id):
+                outcome, cloud = self.run_job(Script(step), id=job_id, required_base_commit=self.v)
+                self.assertEqual(outcome, "job %s → failed" % job_id)
+                event = self.terminal(cloud, job_id)
+                self.assert_refused(event, *phrases)
+                self.assertNotIn("主动报告", event["message"])
+                self.assert_no_proof_anywhere(cloud, job_id)
+
+        # A new commit on the base is verified as before; the report rides on the completion as before.
+        made = []
+        def committed(cwd):
+            made.append(commit(cwd, "partial.txt", "what could be done\n"))
+            write_result(cwd, {"report": BLOCKED["report"]})
+        outcome, cloud = self.run_job(Script(committed), id="committed", required_base_commit=self.v)
+        self.assertEqual(outcome, "job committed → awaiting_review")
+        done = self.terminal(cloud, "committed")
+        self.assert_verified(done, self.v, made[0])
+        self.assertEqual(done["result"]["report"]["verdict"], "blocked")
+        self.assertEqual(done["message"].split(";")[0], "completed")
 
     def test_work_on_the_wrong_base_is_refused(self):
         def wrong(cwd):
@@ -682,6 +794,19 @@ class WorkSessionTest(History):
         cloud = ControlCloud([session_job("first", required_base_commit=self.v)])
         self.assertEqual(self.agent(cloud, adapter).run_once(), "job first → failed")
         self.assert_refused(self.terminal(cloud, "first"), "没有")
+
+    def test_unchanged_turn_that_reported_blocked_says_so(self):
+        adapter = SessionScript(lambda cwd: write_result(cwd, BLOCKED) and None)
+        cloud = ControlCloud([session_job("first", required_base_commit=self.v)])
+        self.assertEqual(self.agent(cloud, adapter).run_once(), "job first → failed")
+        first = self.terminal(cloud, "first")
+        self.assert_refused(first)
+        self.assertEqual(first["message"], inheritance.UNCHANGED_BLOCKED % short(self.v))
+        self.assertEqual(first["provider_session_id"], "native-thread")  # the session can still take a rework turn
+        sent = json.dumps(self.events(cloud, "first"), ensure_ascii=False)
+        for text in (BLOCKED_SUMMARY, "run the frontend tests", "example.invalid"):
+            self.assertNotIn(text, sent)
+        self.assert_no_proof_anywhere(cloud, "first")
 
 
 if __name__ == "__main__":

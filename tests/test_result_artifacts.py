@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from datetime import datetime, timezone
+from unittest import mock
 from pathlib import Path
 
 from timetrace import results, worktree
@@ -163,6 +164,58 @@ class CollectTest(unittest.TestCase):
             self.assertIs(got["dropped_report"], True, bad)
             self.assertEqual(set(got["result"]), {"subtasks"}, bad)
             self.assertEqual(len(got["artifacts"]), 1, bad)
+
+    def test_reported_blocked_only_for_a_valid_blocked_report(self):
+        self.assertFalse(results.reported_blocked(str(self.root)))  # no result.json
+        for value, expected in (({"report": {"verdict": "blocked"}}, True),
+                                ({"report": {"verdict": " blocked ", "summary": "npm DNS failed"}}, True),
+                                ({"report": {"verdict": "needs_review"}}, False),
+                                ({"report": {"verdict": "success"}}, False),
+                                ({"report": {"verdict": "BLOCKED"}}, False),
+                                ({"report": {"verdict": "blocked", "summary": 3}}, False),
+                                ({"report": "blocked"}, False),
+                                ({"verdict": "blocked"}, False),
+                                ({"report": {"verdict": "blocked"}, "subtasks": {"not": "a list"}}, False),
+                                (json.dumps({"report": {"verdict": "blocked"}, "pad": "x" * (64 * 1024)}), False),
+                                ("{\"report\": {\"verdict\": \"blocked\"", False),
+                                (b"\xff\xfe{}", False)):
+            with self.subTest(value=str(value)[:80]):
+                self.write(value)
+                self.assertIs(results.reported_blocked(str(self.root)), expected)
+
+    def test_reported_blocked_never_follows_a_symlink(self):
+        outside = Path(self.tmp.name) / "outside.json"
+        outside.write_text(json.dumps({"report": {"verdict": "blocked"}}))
+        os.symlink(outside, self.root / ".timetrace" / "out" / "result.json")
+        self.assertFalse(results.reported_blocked(str(self.root)))
+        os.remove(self.root / ".timetrace" / "out" / "result.json")
+        os.rmdir(self.root / ".timetrace" / "out")
+        elsewhere = Path(self.tmp.name) / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "result.json").write_text(json.dumps({"report": {"verdict": "blocked"}}))
+        os.symlink(elsewhere, self.root / ".timetrace" / "out")
+        self.assertFalse(results.reported_blocked(str(self.root)))
+
+    def test_an_earlier_runs_blocked_report_is_not_this_runs(self):
+        self.write({"report": {"verdict": "blocked"}})
+        self.assertTrue(results.reported_blocked(str(self.root)))
+        self.assertTrue(results.prepare_out_dir(str(self.root), fresh=True))  # a new run (or a new session turn)
+        self.assertFalse(results.reported_blocked(str(self.root)))
+        self.assertEqual(len(list((self.root / ".timetrace").glob(results.PREVIOUS_PREFIX + "*"))), 1)
+
+    def test_reported_blocked_opens_nothing_the_result_names(self):
+        (self.root / "docs").mkdir()
+        (self.root / "docs" / "req.md").write_text("# req\n")
+        self.write({"report": {"verdict": "blocked"},
+                    "artifacts": ["docs/req.md", {"kind": "file", "ref": "docs/req.md"},
+                                  {"kind": "link", "ref": "https://example.invalid/x"}]})
+        with mock.patch.object(results, "_doc_file", side_effect=AssertionError("opened a declared file")) as opened, \
+                mock.patch.object(results, "_attach_docs", wraps=results._attach_docs) as attach:
+            self.assertTrue(results.reported_blocked(str(self.root)))
+        opened.assert_not_called()
+        attach.assert_not_called()
+        # A completion still reads the declared doc as before.
+        self.assertEqual(results.collect(str(self.root))["artifacts"][0]["content"], "# req\n")
 
     def test_a_path_string_is_read_as_a_doc_artifact(self):
         (self.root / "docs").mkdir()
