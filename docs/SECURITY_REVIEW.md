@@ -205,7 +205,9 @@ worktrees.
   `permission_mode` (e.g. `bypassPermissions`), `allowed_tools`, `sandbox` or
   `extra_args`, these guarantees no longer hold; that is an explicit choice.
 - **I-2 Transport.** Timeouts: Valley 30 s, usage endpoint 15 s, `auth status`
-  / `login status` 20 s, Codex app-server 15 s. No certificate pinning.
+  / `login status` 20 s (at a lease's gate: up to the lease time left less the
+  15 s hold margin, at most 60 s; the probe is still fresh and must still
+  verify), Codex app-server 15 s. No certificate pinning.
 - **I-3 Credential reads** (`tiers.py`, `claude_usage.py`). Only the plan tier
   string and opaque digests leave `tiers.py`; the Keychain secret is read from
   `security … -w` stdout (never argv) and not logged. The OAuth access token

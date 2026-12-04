@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict
 
 from timetrace import __version__
+from timetrace.billing import probe_budget
 from timetrace.cloud import CloudError, LoginExpired
 from timetrace.db import HOLD_CONFIRMED, HOLD_LEGACY_REFUSED, OUTBOX_REFUSED_PAUSE_AFTER, Database
 from timetrace import (approvals, audit, checks, dev_status, folder, inheritance, local_sessions, pause, quota,
@@ -57,6 +58,9 @@ LEASE_OWNER_CHANGED = "lease owner changed"
 # While an AI process runs, a failed renewal or gate check is retried as long
 # as the current lease has more than this left; only then is the run stopped.
 RENEW_HOLD_MARGIN_SECONDS = 15.0
+# A renewal of a running job that takes this long, though it succeeded, is
+# written to the Agent log with its login-check time (durations only).
+SLOW_RENEW_LOG_SECONDS = 5.0
 # An upload, or an approval request waiting to be queued, that takes this long
 # is written to the Agent log (timings and ids only, never event content), so a
 # slow approval can be placed on this computer or on Valley.
@@ -1105,10 +1109,20 @@ class Agent:
         routing_problem = problem(adapter, job)
         if routing_problem:
             return routing_problem
+        cancelled = job.get("status") == "cancelled" or job.get("desired_action") == "cancel"
+        zero_spend = False
+        if not cancelled and deadline > time.time():
+            # A fresh status probe. While this lease still has time it may use
+            # it (less the hold margin) rather than be killed at its default
+            # timeout on a host under heavy pressure; it must still answer
+            # "verified". A cancel or a lapsed lease blocks without waiting on it.
+            with probe_budget(deadline - time.time() - RENEW_HOLD_MARGIN_SECONDS):
+                zero_spend = self._zero_spend(adapter, job)
         reason = deny_reason(DispatchGate(
-            cancelled=job.get("status") == "cancelled" or job.get("desired_action") == "cancel",
+            cancelled=cancelled,
+            # Judged after the probe: a probe that outlived the lease cannot pass.
             lease_valid=deadline > time.time(), runner_online=True, dependencies_ready=True,
-            zero_spend_verified=self._zero_spend(adapter, job),
+            zero_spend_verified=zero_spend,
         ))
         if reason:
             return reason
@@ -1290,19 +1304,39 @@ class Agent:
         """Renew while the AI process runs. A failed request or gate check is
         retried while the lease still has RENEW_HOLD_MARGIN_SECONDS left; a
         cancel, a runner stop or a lease about to lapse stops the run. Every
-        hold and stop is logged with its reason."""
+        hold and stop is logged with its reason, the login check's own reason
+        code and how long the attempt took; so is a slow renewal that worked."""
+        started = time.monotonic()
         renewed, reason = self._renew(claim, adapter, deadline, None, control)
-        if not reason:
-            return renewed, ""
+        took = time.monotonic() - started
         job = claim["job"]
+        if not reason:
+            if took >= SLOW_RENEW_LOG_SECONDS:
+                self.log("job %s: renewal took %.1fs%s" % (job["id"], took, self._login_check_note(adapter)))
+            return renewed, ""
         hard = (reason in ("cancelled", STOPPED, LEASE_OWNER_CHANGED) or job.get("desired_action") == "cancel"
                 or job.get("status") == "cancelled")
         left = renewed - time.time()
+        note = (self._login_check_note(adapter) if reason == "billing_unverified" else "") + (
+            "; renewal attempt %.1fs" % took)
         if not hard and left > RENEW_HOLD_MARGIN_SECONDS:
-            self.log("job %s: renewal held (%s); retrying, %.0fs of lease left" % (job["id"], reason, left))
+            self.log("job %s: renewal held (%s); retrying, %.0fs of lease left%s" % (job["id"], reason, left, note))
             return renewed, ""
-        self.log("job %s: stopping the run: %s" % (job["id"], reason))
+        self.log("job %s: stopping the run: %s%s" % (job["id"], reason, note))
         return renewed, reason
+
+    @staticmethod
+    def _login_check_note(adapter) -> str:
+        """"; billing check <verified|reason code> after N s" from the adapter's
+        latest login verdict, or "". Reads the verdict the gate just produced;
+        never runs a check. Codes and durations only, never tool output."""
+        last = getattr(getattr(adapter, "billing", None), "last", None)
+        try:
+            verdict = last() if callable(last) else None
+            seconds = float(verdict.probe_seconds)
+        except Exception:
+            return ""
+        return "; billing check %s after %.1fs" % ("verified" if verdict.verified else verdict.reason, seconds)
 
     def _renew_wait(self, reason, deadline, control=None):
         """Seconds until the next lease renewal (Valley's renew_after_seconds

@@ -24,7 +24,9 @@ import json
 import os
 import subprocess
 import time
-from dataclasses import dataclass
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Dict, Mapping, Optional, Sequence, Tuple
 
@@ -48,6 +50,33 @@ BILLING_ENV_KEYS: Dict[str, Tuple[str, ...]] = {
 }
 
 STATUS_TIMEOUT_SECONDS = 20.0
+# Upper bound for the wait a caller holding a lease may grant a status probe (probe_budget). On a runner under heavy
+# memory pressure a fresh `claude auth status` (a ~380 MB binary paged back in) has needed more than
+# STATUS_TIMEOUT_SECONDS; killing it at 20 s only to start the next probe cold let a running job's lease lapse.
+STATUS_TIMEOUT_MAX_SECONDS = 60.0
+
+_probe_budget: ContextVar[Optional[float]] = ContextVar("timetrace_billing_probe_budget", default=None)
+
+
+@contextmanager
+def probe_budget(seconds: Optional[float]):
+    """Let a status probe started in this block (on this thread) wait up to `seconds` for its answer: the time the
+    caller's lease can still afford. Only the wait changes. The answer must still come from a fresh probe and still
+    pass every check below; nothing is cached or assumed while waiting."""
+    token = _probe_budget.set(seconds)
+    try:
+        yield
+    finally:
+        _probe_budget.reset(token)
+
+
+def status_timeout() -> float:
+    """How long the next status probe may take: STATUS_TIMEOUT_SECONDS, or the caller's larger probe_budget up to
+    STATUS_TIMEOUT_MAX_SECONDS. A budget never shortens the wait."""
+    budget = _probe_budget.get()
+    if budget is None:
+        return STATUS_TIMEOUT_SECONDS
+    return max(STATUS_TIMEOUT_SECONDS, min(float(budget), STATUS_TIMEOUT_MAX_SECONDS))
 
 
 @dataclass(frozen=True)
@@ -57,6 +86,7 @@ class BillingVerdict:
     reason: str            # "" when verified; otherwise a stable machine-readable code
     auth_method: str       # what the tool reported, for doctor output / logs
     verified_at: float     # epoch seconds of this check
+    probe_seconds: Optional[float] = None  # how long the status command took; None when it was not run
 
 
 def billing_env_keys(provider: str) -> Tuple[str, ...]:
@@ -119,10 +149,21 @@ def verify_claude(cfg: Mapping[str, object], run: Callable[[Sequence[str], float
         if settings_env.get(key):
             return _unverified("claude", "api_key_fallback_in_settings:" + key, "", now)
 
+    started = time.monotonic()
     try:
-        code, output = run([str(cfg.get("bin", "claude")), "auth", "status"], STATUS_TIMEOUT_SECONDS)
+        code, output = run([str(cfg.get("bin", "claude")), "auth", "status"], status_timeout())
     except Exception as exc:  # missing binary, timeout, permission: all mean "cannot verify"
-        return _unverified("claude", "auth_status_unavailable:" + type(exc).__name__, "", now)
+        verdict = _unverified("claude", "auth_status_unavailable:" + type(exc).__name__, "", now)
+    else:
+        verdict = _claude_status_verdict(code, output, now)
+    return _probed(verdict, started)
+
+
+def _probed(verdict: BillingVerdict, started: float) -> BillingVerdict:
+    return replace(verdict, probe_seconds=round(time.monotonic() - started, 2))
+
+
+def _claude_status_verdict(code: int, output: str, now: float) -> BillingVerdict:
     if code != 0:
         # `claude auth status` exits 1 when nobody is logged in and still prints its JSON. That exact answer (exit 1,
         # the whole output one JSON object, loggedIn strictly false) is a classification; any other non-success
@@ -176,10 +217,17 @@ def verify_codex(cfg: Mapping[str, object], run: Callable[[Sequence[str], float]
     if auth.get("OPENAI_API_KEY"):
         return _unverified("codex", "api_key_fallback_in_auth_file", mode, now)
 
+    started = time.monotonic()
     try:
-        code, output = run([str(cfg.get("bin", "codex")), "login", "status"], STATUS_TIMEOUT_SECONDS)
+        code, output = run([str(cfg.get("bin", "codex")), "login", "status"], status_timeout())
     except Exception as exc:
-        return _unverified("codex", "auth_status_unavailable:" + type(exc).__name__, mode, now)
+        verdict = _unverified("codex", "auth_status_unavailable:" + type(exc).__name__, mode, now)
+    else:
+        verdict = _codex_status_verdict(code, output, mode, now)
+    return _probed(verdict, started)
+
+
+def _codex_status_verdict(code: int, output: str, mode: str, now: float) -> BillingVerdict:
     text = output.lower()
     if code == 0 and "logged in using chatgpt" in text:
         return BillingVerdict(provider="codex", verified=True, reason="", auth_method="chatgpt", verified_at=now)
@@ -208,6 +256,10 @@ class BillingVerifier:
         now = self._clock()
         if force or self._cached is None or now - self._cached.verified_at >= self._ttl:
             self._cached = self._check(now)
+        return self._cached
+
+    def last(self) -> Optional[BillingVerdict]:
+        """The most recent verdict, for logs only: never runs a check and never authorises anything."""
         return self._cached
 
 
