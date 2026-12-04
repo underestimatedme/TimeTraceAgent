@@ -22,6 +22,7 @@ listed below, so check commands and any ACP child never inherit them.
 """
 import json
 import os
+import re
 import subprocess
 import time
 from contextlib import contextmanager
@@ -50,20 +51,23 @@ BILLING_ENV_KEYS: Dict[str, Tuple[str, ...]] = {
 }
 
 STATUS_TIMEOUT_SECONDS = 20.0
-# Upper bound for the wait a caller holding a lease may grant a status probe (probe_budget). On a runner under heavy
-# memory pressure a fresh `claude auth status` (a ~380 MB binary paged back in) has needed more than
-# STATUS_TIMEOUT_SECONDS; killing it at 20 s only to start the next probe cold let a running job's lease lapse.
+# Upper bound for the wait a caller holding a lease may grant a status probe (probe_budget). A fresh status command
+# on a heavily loaded runner can take longer than STATUS_TIMEOUT_SECONDS. (On 2026-12-04 two running jobs lost their
+# lease after held renewals that each took about 21-25 s; 0.6.18 logged no sub-reason, so that the probe ran into
+# its timeout there is inferred from timing, not recorded.)
 STATUS_TIMEOUT_MAX_SECONDS = 60.0
+# The reason when a lease-bounded probe has no time left: nothing was started.
+NO_LEASE_TIME = "auth_status_unavailable:no_lease_time"
 
-_probe_budget: ContextVar[Optional[float]] = ContextVar("timetrace_billing_probe_budget", default=None)
+_probe_budget: ContextVar[Optional[Tuple[float, float]]] = ContextVar("timetrace_billing_probe_budget", default=None)
 
 
 @contextmanager
-def probe_budget(seconds: Optional[float]):
-    """Let a status probe started in this block (on this thread) wait up to `seconds` for its answer: the time the
-    caller's lease can still afford. Only the wait changes. The answer must still come from a fresh probe and still
-    pass every check below; nothing is cached or assumed while waiting."""
-    token = _probe_budget.set(seconds)
+def probe_budget(deadline: Optional[float], reserve: float = 0.0):
+    """Bound a status probe started in this block (on this thread) by the caller's lease, which ends at `deadline`
+    (epoch seconds): see status_timeout. Only the wait changes. The answer must still come from a fresh probe and
+    still pass every check below; nothing is cached or assumed while waiting. None: no lease, the default wait."""
+    token = _probe_budget.set(None if deadline is None else (float(deadline), float(reserve)))
     try:
         yield
     finally:
@@ -71,12 +75,15 @@ def probe_budget(seconds: Optional[float]):
 
 
 def status_timeout() -> float:
-    """How long the next status probe may take: STATUS_TIMEOUT_SECONDS, or the caller's larger probe_budget up to
-    STATUS_TIMEOUT_MAX_SECONDS. A budget never shortens the wait."""
+    """How long the next status probe may take. Without a probe_budget: STATUS_TIMEOUT_SECONDS. Within one: the
+    lease time left less `reserve` when that is longer (at most STATUS_TIMEOUT_MAX_SECONDS), and never more than the
+    lease time actually left; zero or less means no probe may start."""
     budget = _probe_budget.get()
     if budget is None:
         return STATUS_TIMEOUT_SECONDS
-    return max(STATUS_TIMEOUT_SECONDS, min(float(budget), STATUS_TIMEOUT_MAX_SECONDS))
+    deadline, reserve = budget
+    left = deadline - time.time()
+    return min(left, max(STATUS_TIMEOUT_SECONDS, min(left - reserve, STATUS_TIMEOUT_MAX_SECONDS)))
 
 
 @dataclass(frozen=True)
@@ -87,6 +94,41 @@ class BillingVerdict:
     auth_method: str       # what the tool reported, for doctor output / logs
     verified_at: float     # epoch seconds of this check
     probe_seconds: Optional[float] = None  # how long the status command took; None when it was not run
+
+
+# What a log line may say about a verdict's reason: one of these fixed categories, with its detail only where the
+# detail is itself fixed (a variable name listed in BILLING_ENV_KEYS), an exit status or an exception class name.
+# A detail taken from a tool's output or a credential file (an auth method, an API provider) is never logged.
+_REASON_CATEGORIES = frozenset((
+    "api_key_fallback_in_env", "settings_unreadable", "api_key_helper_configured", "api_key_fallback_in_settings",
+    "auth_status_unavailable", "not_logged_in", "auth_method_not_subscription", "api_provider_not_first_party",
+    "subscription_unknown", "auth_status_unparseable", "auth_file_unreadable", "api_key_fallback_in_auth_file",
+))
+_ENV_KEY_REASONS = ("api_key_fallback_in_env", "api_key_fallback_in_settings")
+_ALL_ENV_KEYS = frozenset(key for keys in BILLING_ENV_KEYS.values() for key in keys)
+_UNAVAILABLE_DETAIL = re.compile(r"exit_-?\d{1,3}|no_lease_time|[A-Z][A-Za-z0-9_]{0,63}")
+
+
+def log_summary(verdict: object) -> str:
+    """A verdict as a log line may carry it: "verified", or the reason's fixed category (see _REASON_CATEGORIES;
+    "other" for any other reason), then "after N.Ns" when the status command ran. "not_run" without a verdict."""
+    if not isinstance(verdict, BillingVerdict):
+        return "not_run"
+    if verdict.verified is True:
+        text = "verified"
+    else:
+        category, _, detail = verdict.reason.partition(":") if isinstance(verdict.reason, str) else ("", "", "")
+        if category not in _REASON_CATEGORIES:
+            text = "other"
+        elif (detail in _ALL_ENV_KEYS if category in _ENV_KEY_REASONS
+              else category == "auth_status_unavailable" and _UNAVAILABLE_DETAIL.fullmatch(detail)):
+            text = category + ":" + detail
+        else:
+            text = category
+    seconds = verdict.probe_seconds
+    if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) and 0 <= seconds < 10_000:
+        text += " after %.1fs" % seconds
+    return text
 
 
 def billing_env_keys(provider: str) -> Tuple[str, ...]:
@@ -149,17 +191,24 @@ def verify_claude(cfg: Mapping[str, object], run: Callable[[Sequence[str], float
         if settings_env.get(key):
             return _unverified("claude", "api_key_fallback_in_settings:" + key, "", now)
 
+    return _status_probe("claude", [str(cfg.get("bin", "claude")), "auth", "status"], run, "", now,
+                         lambda code, output: _claude_status_verdict(code, output, now))
+
+
+def _status_probe(provider: str, cmd: Sequence[str], run: Callable[[Sequence[str], float], Tuple[int, str]],
+                  auth_method: str, now: float, classify: Callable[[int, str], BillingVerdict]) -> BillingVerdict:
+    """Run the status command once within status_timeout() and classify its answer, recording how long it took. With
+    no lease time left the command is not started (and probe_seconds stays None)."""
+    timeout = status_timeout()
+    if timeout <= 0:
+        return _unverified(provider, NO_LEASE_TIME, auth_method, now)
     started = time.monotonic()
     try:
-        code, output = run([str(cfg.get("bin", "claude")), "auth", "status"], status_timeout())
+        code, output = run(cmd, timeout)
     except Exception as exc:  # missing binary, timeout, permission: all mean "cannot verify"
-        verdict = _unverified("claude", "auth_status_unavailable:" + type(exc).__name__, "", now)
+        verdict = _unverified(provider, "auth_status_unavailable:" + type(exc).__name__, auth_method, now)
     else:
-        verdict = _claude_status_verdict(code, output, now)
-    return _probed(verdict, started)
-
-
-def _probed(verdict: BillingVerdict, started: float) -> BillingVerdict:
+        verdict = classify(code, output)
     return replace(verdict, probe_seconds=round(time.monotonic() - started, 2))
 
 
@@ -217,14 +266,8 @@ def verify_codex(cfg: Mapping[str, object], run: Callable[[Sequence[str], float]
     if auth.get("OPENAI_API_KEY"):
         return _unverified("codex", "api_key_fallback_in_auth_file", mode, now)
 
-    started = time.monotonic()
-    try:
-        code, output = run([str(cfg.get("bin", "codex")), "login", "status"], status_timeout())
-    except Exception as exc:
-        verdict = _unverified("codex", "auth_status_unavailable:" + type(exc).__name__, mode, now)
-    else:
-        verdict = _codex_status_verdict(code, output, mode, now)
-    return _probed(verdict, started)
+    return _status_probe("codex", [str(cfg.get("bin", "codex")), "login", "status"], run, mode, now,
+                         lambda code, output: _codex_status_verdict(code, output, mode, now))
 
 
 def _codex_status_verdict(code: int, output: str, mode: str, now: float) -> BillingVerdict:
