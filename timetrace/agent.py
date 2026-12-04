@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict
 
 from timetrace import __version__
+from timetrace.billing import log_summary, probe_budget
 from timetrace.cloud import CloudError, LoginExpired
 from timetrace.db import HOLD_CONFIRMED, HOLD_LEGACY_REFUSED, OUTBOX_REFUSED_PAUSE_AFTER, Database
 from timetrace import (approvals, audit, checks, dev_status, folder, inheritance, local_sessions, pause, quota,
@@ -57,6 +58,9 @@ LEASE_OWNER_CHANGED = "lease owner changed"
 # While an AI process runs, a failed renewal or gate check is retried as long
 # as the current lease has more than this left; only then is the run stopped.
 RENEW_HOLD_MARGIN_SECONDS = 15.0
+# A renewal of a running job that takes this long, though it succeeded, is
+# written to the Agent log with its login-check time (durations only).
+SLOW_RENEW_LOG_SECONDS = 5.0
 # An upload, or an approval request waiting to be queued, that takes this long
 # is written to the Agent log (timings and ids only, never event content), so a
 # slow approval can be placed on this computer or on Valley.
@@ -1105,14 +1109,27 @@ class Agent:
         routing_problem = problem(adapter, job)
         if routing_problem:
             return routing_problem
+        cancelled = job.get("status") == "cancelled" or job.get("desired_action") == "cancel"
+        zero_spend = False
+        if not cancelled and deadline > time.time():
+            # A fresh status probe, bounded by this lease (billing.status_timeout):
+            # longer than its default while the lease less the hold margin affords
+            # it, never past the lease itself. It must still answer "verified". A
+            # cancel, or a lease that lapsed (also during the routing read), blocks
+            # without starting it.
+            with probe_budget(deadline, RENEW_HOLD_MARGIN_SECONDS):
+                zero_spend = self._zero_spend(adapter, job)
         reason = deny_reason(DispatchGate(
-            cancelled=job.get("status") == "cancelled" or job.get("desired_action") == "cancel",
+            cancelled=cancelled,
+            # Judged after the probe: a probe that outlived the lease cannot pass.
             lease_valid=deadline > time.time(), runner_online=True, dependencies_ready=True,
-            zero_spend_verified=self._zero_spend(adapter, job),
+            zero_spend_verified=zero_spend,
         ))
         if reason:
             return reason
         capabilities = adapter_capabilities(adapter)
+        if deadline <= time.time():
+            return "lease_expired"  # the capability read (it may read the Keychain) outlived the lease
         if capabilities.get("can_dispatch") is not True:
             return "dispatch_unavailable"
         if job.get("work_session_id") and capabilities.get("can_interact") is not True:
@@ -1175,7 +1192,10 @@ class Agent:
             job["desired_action"] = "cancel"
         renewed = self._deadline(dict(lease, job=job))
         local_cancel = (control is not None and control.cancel_event.is_set() and not control.interrupted)
-        reason = self._stop_reason() or ("cancelled" if local_cancel else "") or gate(renewed)
+        # Until this gate passes, authority ends with the earlier lease: the gate
+        # (and the login check in it) is judged and bounded by that, so it cannot
+        # run past the old lease and then bridge the gap.
+        reason = self._stop_reason() or ("cancelled" if local_cancel else "") or gate(min(deadline, renewed))
         if job.get("desired_action") == "cancel" or job.get("status") == "cancelled":
             reason = "cancelled"
         if min(deadline, renewed) <= time.time() and not reason:
@@ -1290,19 +1310,41 @@ class Agent:
         """Renew while the AI process runs. A failed request or gate check is
         retried while the lease still has RENEW_HOLD_MARGIN_SECONDS left; a
         cancel, a runner stop or a lease about to lapse stops the run. Every
-        hold and stop is logged with its reason."""
+        hold and stop is logged with its reason, the login check's fixed reason
+        category and how long the attempt took; so is a slow renewal that worked."""
+        since, started = time.time(), time.monotonic()
         renewed, reason = self._renew(claim, adapter, deadline, None, control)
-        if not reason:
-            return renewed, ""
+        took = time.monotonic() - started
         job = claim["job"]
+        if not reason:
+            if took >= SLOW_RENEW_LOG_SECONDS:
+                self.log("job %s: renewal took %.1fs%s" % (job["id"], took, self._login_check_note(adapter, since)))
+            return renewed, ""
         hard = (reason in ("cancelled", STOPPED, LEASE_OWNER_CHANGED) or job.get("desired_action") == "cancel"
                 or job.get("status") == "cancelled")
         left = renewed - time.time()
+        note = (self._login_check_note(adapter, since) if reason == "billing_unverified" else "") + (
+            "; renewal attempt %.1fs" % took)
         if not hard and left > RENEW_HOLD_MARGIN_SECONDS:
-            self.log("job %s: renewal held (%s); retrying, %.0fs of lease left" % (job["id"], reason, left))
+            self.log("job %s: renewal held (%s); retrying, %.0fs of lease left%s" % (job["id"], reason, left, note))
             return renewed, ""
-        self.log("job %s: stopping the run: %s" % (job["id"], reason))
+        self.log("job %s: stopping the run: %s%s" % (job["id"], reason, note))
         return renewed, reason
+
+    @staticmethod
+    def _login_check_note(adapter, since) -> str:
+        """"; billing check <verified | fixed reason category>[ after N.Ns]" for
+        the login check this attempt (started at epoch `since`) ran, "; billing
+        check not_run" when it ran none (billing.log_summary). Reads the
+        adapter's latest verdict; never runs a check, never logs free text."""
+        last = getattr(getattr(adapter, "billing", None), "last", None)
+        try:
+            verdict = last() if callable(last) else None
+            if not verdict.verified_at >= since:
+                verdict = None
+        except Exception:
+            verdict = None
+        return "; billing check " + log_summary(verdict)
 
     def _renew_wait(self, reason, deadline, control=None):
         """Seconds until the next lease renewal (Valley's renew_after_seconds
