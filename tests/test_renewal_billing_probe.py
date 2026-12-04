@@ -345,11 +345,17 @@ class ProbeBudgetTest(unittest.TestCase):
 
     def test_the_wait_never_goes_past_the_lease(self):
         # A hold margin larger than the lease itself: the probe gets the lease time actually left, no more.
-        for left in (18.0, 2.0, .2):
+        # Fixed clock and dyadic times, so deadline and time left are exact floats. With the wall clock, `now + .2`
+        # near the current epoch rounds by up to half an ulp (~1.2e-7 s) and `left` once read 0.20000004768371582.
+        now = 1_790_000_000.0
+        for left in (18.0, 2.0, .25):
             with self.subTest(left=left):
-                timeout = self.timeout_with(left)
+                deadline = now + left
+                self.assertEqual(deadline - now, left)
+                with patch("timetrace.billing.time.time", return_value=now), billing.probe_budget(deadline, 15.0):
+                    timeout = billing.status_timeout()
                 self.assertLessEqual(timeout, left)
-                self.assertGreater(timeout, left - .5)
+                self.assertEqual(timeout, left)
 
     def test_no_lease_time_left_starts_no_probe(self):
         for left in (0.0, -5.0):
