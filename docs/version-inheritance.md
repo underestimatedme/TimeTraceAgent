@@ -35,6 +35,11 @@ Valley 可以在任务 job 上指定这次工作必须在哪个版本之上继�
   模型能写的东西——`refs/replace`、object 目录里的 commit-graph 或被改写的松散对象、`.timetrace/out/result.json`——都无法伪造证明。
 - 不满足时发送 `failed`（工作会话附带 `provider_session_id`，可以继续返工），改动保留在任务分支上，不带 `output_commit`，
   也不带 `verified_base_commit`。
+- 交付的就是该版本本身，而这次运行自己的 `.timetrace/out/result.json` 按完成时的同一套规则读取（限长的普通文件、不跟随符号链接、
+  整个结果有效且 `report` 有效）后结论是 `blocked` 时，仍然是同样的 `failed`，只是 `message` 换成固定文字：AI 主动报告这一步受阻、
+  没有在要求继承的版本之上产生新的提交、受阻原因请查看执行日志。只用到这个经过校验的结论；AI 写的摘要、未完成项和产出物都不转述、
+  不上传，`result.json` 声明的文件不打开，链接不跟随。没有报告、报告无效或结论不是 `blocked`、交付不在该版本之上（错误基础、
+  合并洗白、未提交的实现）时，提示与以前完全相同。
 
 ## 与旧版本混用
 
@@ -42,4 +47,4 @@ Valley 可以在任务 job 上指定这次工作必须在哪个版本之上继�
 Valley 对要求继承的 job，只能在完成事件带有与要求一致的 `verified_base_commit` 时接受交付。
 
 测试：`tests/test_version_inheritance.py`（真实 git：新任务、单个与多个提交、未改动、错误基础、合并洗白、replace ref、grafts、
-被改写的对象文件、伪造的 result.json、工作流输入合并、额度恢复与重启、工作会话返工、同样的重做、更新的基础版本、快进后崩溃再重启）。
+被改写的对象文件、伪造的 result.json、未改动但自报受阻、工作流输入合并、额度恢复与重启、工作会话返工、同样的重做、更新的基础版本、快进后崩溃再重启）。

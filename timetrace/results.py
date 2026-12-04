@@ -360,12 +360,14 @@ def _artifacts(raw: Any):
     return kept, len(raw) - len(kept)
 
 
-def collect(root: str, head: Callable[[], Optional[str]] = lambda: None) -> Optional[Dict[str, Any]]:
+def collect(root: str, head: Callable[[], Optional[str]] = lambda: None, *,
+            read_docs: bool = True) -> Optional[Dict[str, Any]]:
     """None when the run wrote no result.json; otherwise
     {"valid": bool, "artifacts": [...], "result": {"pipeline_draft"?: {...}, "subtasks"?: [...], "report"?: {...}} | None,
      "dropped_artifacts": int, "dropped_draft": bool, "dropped_report": bool (valid only)}.
     An invalid file yields valid=False with no artifacts and no result; bad
-    artifact entries alone only raise dropped_artifacts."""
+    artifact entries alone only raise dropped_artifacts. `read_docs=False`:
+    no file a `doc` artifact names is opened (and `head` is never called)."""
     base = Path(root)
     try:
         for i in range(1, len(OUT_DIR) + 1):
@@ -398,7 +400,8 @@ def collect(root: str, head: Callable[[], Optional[str]] = lambda: None) -> Opti
                 report = _report(parsed["report"])
             except Invalid:
                 dropped_report = True
-        _attach_docs(base, artifacts, head)
+        if read_docs:
+            _attach_docs(base, artifacts, head)
         artifacts = redact_all(artifacts)
         _fit(artifacts)
         result = {}
@@ -413,6 +416,23 @@ def collect(root: str, head: Callable[[], Optional[str]] = lambda: None) -> Opti
                 "dropped_draft": dropped_draft, "dropped_report": dropped_report}
     except (Invalid, RecursionError):
         return {"valid": False, "artifacts": [], "result": None}
+
+
+def reported_blocked(root: str) -> bool:
+    """Whether this run's own result.json says it was blocked: the file is read
+    and checked exactly as `collect` reads it for a completion (a bounded
+    regular file, never through a symlink, a valid result whose `report` is
+    valid) and its verdict is `blocked`. No file it names is opened and no
+    link is followed. Only the verdict, one of three fixed values, is used:
+    none of the report's text. False on anything else, never an exception."""
+    try:
+        structured = collect(root, read_docs=False)
+        if not structured or not structured.get("valid"):
+            return False
+        report = (structured.get("result") or {}).get("report")
+        return isinstance(report, dict) and report.get("verdict") == "blocked"
+    except Exception:
+        return False
 
 
 # ---- review_turn verdicts ------------------------------------------------------
