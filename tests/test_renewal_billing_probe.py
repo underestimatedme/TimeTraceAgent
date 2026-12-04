@@ -73,6 +73,7 @@ class FakeCliAgent(unittest.TestCase):
         repo = home / "repo"
         init_repo(repo)
         self.db = Database(home / "timetrace.db")
+        self.addCleanup(self.db.close)
         self.db.upsert_workspace("ws1", "repo", str(repo), "main")
         self.cloud = ShortLeaseCloud()
         self.slow_flag = home / "host-under-pressure"
