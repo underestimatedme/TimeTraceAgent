@@ -152,14 +152,21 @@ class ShutdownTest(unittest.TestCase):
         agent = self.agent(cloud, adapter, heartbeat_interval=.1)
         renew = agent._renew
 
-        def interrupted(*args):
+        def interrupted(*args, **kwargs):
             if adapter.entered.is_set():
                 raise KeyboardInterrupt()
-            return renew(*args)
+            return renew(*args, **kwargs)
         agent._renew = interrupted
         started = time.monotonic()
-        with self.assertRaises(KeyboardInterrupt):
-            agent.run_forever(interval=0, log=lambda message: None)
+        # A missing interrupt must fail the test instead of spinning on an empty queue.
+        watchdog = threading.Timer(10, agent.stop)
+        watchdog.start()
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                agent.run_forever(interval=0, log=lambda message: None)
+        finally:
+            watchdog.cancel()
+            watchdog.join()
         self.assertLess(time.monotonic() - started, 10)
         self.assertEqual(adapter.cancelled, [True])
         self.assert_locks_free()
