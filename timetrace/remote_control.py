@@ -79,7 +79,9 @@ class RunControl:
         self._last_reply = ""
 
     # ---- job thread: lease responses and events ---------------------------
-    def apply_lease(self, lease: Any) -> None:
+    def apply_lease(self, lease: Any, hold_input: bool = False) -> None:
+        """`hold_input`: the renewal's login check stood on a reused answer (billing.reuse_recent_answer), so no
+        appended instruction reaches the tool now. Left unacknowledged, it comes again with the next lease."""
         if not isinstance(lease, dict):
             return
         after = lease.get("renew_after_seconds")
@@ -87,6 +89,8 @@ class RunControl:
             self.renew_after = float(after)
         for control in lease.get("controls") or []:
             if isinstance(control, dict):
+                if hold_input and control.get("action") == "append":
+                    continue
                 self._control(control)
         for decision in lease.get("approvals") or []:
             if isinstance(decision, dict):

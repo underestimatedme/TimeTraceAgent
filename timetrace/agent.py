@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict
 
 from timetrace import __version__
-from timetrace.billing import log_summary, probe_budget
+from timetrace.billing import log_summary, probe_budget, reuse_recent_answer
 from timetrace.cloud import CloudError, LoginExpired
 from timetrace.db import HOLD_CONFIRMED, HOLD_LEGACY_REFUSED, OUTBOX_REFUSED_PAUSE_AFTER, Database
 from timetrace import (approvals, audit, checks, dev_status, folder, inheritance, local_sessions, pause, quota,
@@ -189,9 +189,13 @@ def _capability_zero_spend(adapter: Any, job: Dict[str, Any]) -> bool:
     verdict = getattr(getattr(adapter, "billing", None), "verdict", None)
     if callable(verdict):
         try:
-            verdict(force=True)
+            own = verdict(force=True)
         except Exception:
             return False
+        if getattr(own, "reused_from", None) is not None:
+            # Answered for this gate only (billing.reuse_recent_answer: a renewal of a running process); never
+            # cached, so the capability read below would not see it, and nothing else can act on it.
+            return own.verified is True
     return adapter_zero_spend_verified(adapter)
 
 
@@ -1136,9 +1140,11 @@ class Agent:
             return "interactivity_unavailable"
         return ""
 
-    def _renew(self, claim, adapter, deadline, gate=None, control=None):
+    def _renew(self, claim, adapter, deadline, gate=None, control=None, hold_input=None):
         """`gate(deadline)` → block reason; default: the AI job gate. A
-        protocol-2 response's controls[] / approvals[] go to `control`."""
+        protocol-2 response's controls[] / approvals[] go to `control`; appended
+        instructions stay with Valley while `hold_input()` (the gate passed on a
+        reused login answer, see _renew_running)."""
         job = claim["job"]
         session = bool(job.get("work_session_id"))
         gate = gate or (lambda at: self._gate(adapter, job, at))
@@ -1172,7 +1178,10 @@ class Agent:
         if lease.get("desired_action") == "cancel":
             claim["job"]["desired_action"] = "cancel"
         if control is not None:
-            control.apply_lease(lease)
+            if hold_input is not None and hold_input():
+                control.apply_lease(lease, hold_input=True)
+            else:
+                control.apply_lease(lease)
         renewed = self._deadline(dict(lease, job=claim["job"]))
         # Include time spent in the renewal request: a late response cannot
         # bridge an interval in which this owner no longer held a lease.
@@ -1313,9 +1322,21 @@ class Agent:
         hold and stop is logged with its reason, the login check's fixed reason
         category and how long the attempt took; so is a slow renewal that worked."""
         since, started = time.time(), time.monotonic()
-        renewed, reason = self._renew(claim, adapter, deadline, None, control)
-        took = time.monotonic() - started
         job = claim["job"]
+
+        reused = [False]
+
+        def renewal_gate(at):
+            # The AI process already runs under a verified login: a status command that only times out in this gate
+            # may be answered by a recent verified answer (billing.reuse_recent_answer). Only the gate itself: new
+            # provider input that the renewed lease releases is checked outside it (work sessions), or held while
+            # the gate before it stood on a reused answer (instructions appended to a task run; _renew).
+            with reuse_recent_answer() as scope:
+                reason = self._gate(adapter, job, at)
+            reused[0] = scope.used
+            return reason
+        renewed, reason = self._renew(claim, adapter, deadline, renewal_gate, control, hold_input=lambda: reused[0])
+        took = time.monotonic() - started
         if not reason:
             if took >= SLOW_RENEW_LOG_SECONDS:
                 self.log("job %s: renewal took %.1fs%s" % (job["id"], took, self._login_check_note(adapter, since)))
@@ -1801,7 +1822,11 @@ class Agent:
                     result.session_id = None
                 # An interrupt that lost the race to completion is not a cancel.
                 cancelled_by = "" if user_interrupted() else self._cancel_reason(cancel_event)
-                reason = reason or cancelled_by or self._gate(adapter, job, deadline)
+                reason = reason or cancelled_by
+                if not reason:
+                    # The run this gate closes started under a verified login (see _renew_running).
+                    with reuse_recent_answer():
+                        reason = self._gate(adapter, job, deadline)
                 if reason:
                     if not spawned or reason in ("cancelled", STOPPED):
                         return self._blocked(claim, plan_key, reason, checkpoint,
