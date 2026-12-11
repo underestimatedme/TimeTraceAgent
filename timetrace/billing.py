@@ -24,6 +24,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -58,8 +59,43 @@ STATUS_TIMEOUT_SECONDS = 20.0
 STATUS_TIMEOUT_MAX_SECONDS = 60.0
 # The reason when a lease-bounded probe has no time left: nothing was started.
 NO_LEASE_TIME = "auth_status_unavailable:no_lease_time"
+# While an AI process the gate already let start is running, how old a verified answer from the status command may
+# be and still stand in for a later status command that only ran out of time. On 2026-12-11 a runner swapping heavily
+# took 52 s to answer `claude auth status` and then timed out, stopping a run whose login had been verified minutes
+# earlier; idle, the same command answers in well under a second. Only a timeout is bridged, only inside
+# reuse_recent_answer() (renewals of a running process, never a gate before a spawn), and never from a reused answer.
+VERIFIED_REUSE_SECONDS = 600.0
+# A status command that ran out of time, or that the lease could not afford to start: neither says anything about
+# the login. With a recent answer to stand in, such a command never gets the reserve the renewal itself needs
+# (status_timeout), so a hung command cannot use up the lease.
+_BRIDGEABLE_REASONS = frozenset(("auth_status_unavailable:TimeoutExpired", NO_LEASE_TIME))
 
 _probe_budget: ContextVar[Optional[Tuple[float, float]]] = ContextVar("timetrace_billing_probe_budget", default=None)
+_reuse_recent: ContextVar[Optional["ReuseScope"]] = ContextVar("timetrace_billing_reuse_recent_answer", default=None)
+_short_probe: ContextVar[bool] = ContextVar("timetrace_billing_short_probe", default=False)
+
+
+class ReuseScope:
+    """One reuse_recent_answer() block. `used` turns true once a check in it was answered by a reused verdict: what
+    that block let through stands on no status answer of its own, so it must not release new provider input."""
+    __slots__ = ("used",)
+
+    def __init__(self):
+        self.used = False
+
+
+@contextmanager
+def reuse_recent_answer():
+    """Within this block (on this thread) a verifier may answer a status command that only timed out with its latest
+    verified answer, if that answer is younger than VERIFIED_REUSE_SECONDS. For renewals while an already started AI
+    process runs; a gate before any spawn never enters it, so a spawn always needs an answer of its own. Yields the
+    block's ReuseScope."""
+    scope = ReuseScope()
+    token = _reuse_recent.set(scope)
+    try:
+        yield scope
+    finally:
+        _reuse_recent.reset(token)
 
 
 @contextmanager
@@ -83,6 +119,10 @@ def status_timeout() -> float:
         return STATUS_TIMEOUT_SECONDS
     deadline, reserve = budget
     left = deadline - time.time()
+    if _short_probe.get():
+        # A recent verified answer can stand in for a timeout (reuse_recent_answer): the probe may use what the lease
+        # affords up to the cap, but never the reserve, which stays with the renewal request itself.
+        return min(STATUS_TIMEOUT_MAX_SECONDS, left - reserve)
     return min(left, max(STATUS_TIMEOUT_SECONDS, min(left - reserve, STATUS_TIMEOUT_MAX_SECONDS)))
 
 
@@ -94,6 +134,9 @@ class BillingVerdict:
     auth_method: str       # what the tool reported, for doctor output / logs
     verified_at: float     # epoch seconds of this check
     probe_seconds: Optional[float] = None  # how long the status command took; None when it was not run
+    # Epoch seconds of the verified answer this verdict reuses because its own status command timed out (see
+    # reuse_recent_answer); None for a verdict that stands on its own answer.
+    reused_from: Optional[float] = None
 
 
 # What a log line may say about a verdict's reason: one of these fixed categories, with its detail only where the
@@ -114,6 +157,15 @@ def log_summary(verdict: object) -> str:
     "other" for any other reason), then "after N.Ns" when the status command ran. "not_run" without a verdict."""
     if not isinstance(verdict, BillingVerdict):
         return "not_run"
+    reused = verdict.reused_from
+    if verdict.verified is True and isinstance(reused, (int, float)) and not isinstance(reused, bool):
+        age = verdict.verified_at - reused
+        text = "verified by reusing the answer from %.0fs earlier (status timed out" % age if 0 <= age < 10_000 \
+            else "verified by reusing an earlier answer (status timed out"
+        seconds = verdict.probe_seconds
+        if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) and 0 <= seconds < 10_000:
+            text += " after %.1fs" % seconds
+        return text + ")"
     if verdict.verified is True:
         text = "verified"
     else:
@@ -286,24 +338,71 @@ def _codex_status_verdict(code: int, output: str, mode: str, now: float) -> Bill
 
 class BillingVerifier:
     """Cached verdict. `ttl_seconds` keeps `capabilities()` cheap; the dispatch
-    gate asks with `force=True` right before spawning."""
+    gate asks with `force=True` right before spawning.
+
+    Inside reuse_recent_answer() a forced check whose status command only timed out may be answered with the latest
+    verified answer. Such a reused verdict goes to that caller alone: it is never cached, so capabilities(), another
+    thread's gate and the spawn check only ever see verdicts that stand on their own answer. Any other answer that does
+    not verify ends reuse at once, also for a check that was already running when it arrived (generation)."""
 
     def __init__(self, check: Callable[[float], BillingVerdict], ttl_seconds: float = 300.0,
-                 clock: Callable[[], float] = time.time):
+                 clock: Callable[[], float] = time.time, reuse_seconds: Optional[float] = None):
         self._check = check
         self._ttl = ttl_seconds
         self._clock = clock
+        self._reuse = reuse_seconds  # None: VERIFIED_REUSE_SECONDS, read when used
+        self._lock = threading.Lock()
         self._cached: Optional[BillingVerdict] = None
+        self._last: Optional[BillingVerdict] = None  # the latest check's verdict as handed out, reused or not: logs only
+        # The latest verdict verified on a status command's own answer, and a count of the answers that ended reuse.
+        self._answered: Optional[BillingVerdict] = None
+        self._generation = 0
 
     def verdict(self, force: bool = False) -> BillingVerdict:
         now = self._clock()
-        if force or self._cached is None or now - self._cached.verified_at >= self._ttl:
-            self._cached = self._check(now)
-        return self._cached
+        with self._lock:
+            cached = self._cached
+            if not force and cached is not None and now - cached.verified_at < self._ttl:
+                return cached  # a cache read is no check: last() keeps naming the latest check
+            answered, generation = self._answered, self._generation
+        short = _reuse_recent.get() is not None and answered is not None and self._young(answered.verified_at, now)
+        token = _short_probe.set(bool(short))
+        try:
+            fresh = self._check(now)
+        finally:
+            _short_probe.reset(token)
+        with self._lock:
+            result = self._settle(fresh, generation)
+            self._last = result
+            return result
+
+    def _young(self, answered_at: float, now: float) -> bool:
+        window = VERIFIED_REUSE_SECONDS if self._reuse is None else self._reuse
+        return 0 <= now - answered_at < window
+
+    def _settle(self, fresh: BillingVerdict, generation: int) -> BillingVerdict:
+        """Called with the lock held. Caches `fresh` and returns what this caller may act on."""
+        self._cached = fresh
+        if fresh.verified:
+            self._answered = fresh
+            return fresh
+        if fresh.reason not in _BRIDGEABLE_REASONS:
+            # A definite answer (signed out, an API-key path, an unreadable file...) ends any reuse, including by a
+            # check that started before it and is still waiting for its status command.
+            self._answered = None
+            self._generation += 1
+            return fresh
+        answered, scope = self._answered, _reuse_recent.get()
+        if (scope is not None and generation == self._generation and answered is not None
+                and self._young(answered.verified_at, self._clock())):
+            scope.used = True
+            return replace(fresh, verified=True, reason="", auth_method=answered.auth_method,
+                           reused_from=answered.verified_at)
+        return fresh
 
     def last(self) -> Optional[BillingVerdict]:
         """The most recent verdict, for logs only: never runs a check and never authorises anything."""
-        return self._cached
+        return self._last
 
 
 class StaticBilling:

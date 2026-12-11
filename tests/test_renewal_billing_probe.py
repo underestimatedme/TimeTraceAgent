@@ -158,10 +158,25 @@ class PressureRenewalTest(FakeCliAgent):
         self.assertTrue(slow, self.logs)
         self.assertRegex(slow[0], r"renewal took \d+\.\ds; billing check verified after \d+\.\ds$")
 
+    def test_a_hung_check_after_a_recent_answer_keeps_the_run_and_says_so(self):
+        # 2026-12-11: the login was verified before the spawn; under memory pressure the status command then hung.
+        # The verified answer stands in for timeouts (billing.reuse_recent_answer), so renewals still go out.
+        self.write_scenario(60.0)
+        outcome = self.run_job()
+        self.assertEqual(outcome, "job j1 → awaiting_review", self.logs)
+        self.assertEqual(self.cancelled, [])
+        self.assertGreaterEqual(self.cloud.renewals - self.renewals_at_pressure, 1, self.logs)
+        reused = [line for line in self.logs if "billing check verified by reusing the answer from" in line]
+        self.assertTrue(reused, self.logs)
+        self.assertRegex(reused[0], r"renewal took \d+\.\ds; billing check verified by reusing the answer from \d+s "
+                                    r"earlier \(status timed out after \d+\.\ds\)$")
+        self.assertFalse([line for line in self.logs if "stopping the run" in line], self.logs)
+
     def test_check_that_cannot_answer_in_the_lease_still_stops_the_run_and_says_why(self):
         self.write_scenario(60.0)  # hangs: never answers within what the lease can afford
         started = time.monotonic()
-        outcome = self.run_job()
+        with patch("timetrace.billing.VERIFIED_REUSE_SECONDS", 0.0):  # no earlier answer may stand in
+            outcome = self.run_job()
         self.assertIsNotNone(self.renewals_at_pressure, "the run started: the login was verified before the spawn")
         self.assertIn("billing_unverified", outcome)
         self.assertEqual(self.cancelled, [True])
@@ -229,7 +244,7 @@ class FakeControl:
     def authorize_provider_input(self, deadline):
         self.authorized.append(deadline)
 
-    def apply_lease(self, lease):
+    def apply_lease(self, lease, hold_input=False):
         self.applied.append(lease)
 
 
