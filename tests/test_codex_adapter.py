@@ -318,6 +318,8 @@ with open(os.environ["TT_FAKE_TRANSCRIPT"], "a") as fh:
 if "-o" in sys.argv:
     with open(sys.argv[sys.argv.index("-o") + 1], "w") as fh:
         fh.write("the token is " + str(token) + " and the last one was " + old)
+if os.environ.get("TT_FAKE_READY"):
+    open(os.environ["TT_FAKE_READY"], "w").close()
 print("diagnosticprefix" + str(token) + "suffix")
 print("lastrun" + old)
 time.sleep(float(os.environ.get("TT_FAKE_SLEEP", "0")))
@@ -390,10 +392,26 @@ sys.exit(int(os.environ.get("TT_FAKE_EXIT", "0")))
                 kept = []
                 if name == "cancelled while running":
                     cancel = threading.Event()
-                    timer = threading.Timer(1.0, cancel.set)
-                    timer.start()
-                    self.addCleanup(timer.cancel)
-                    self.run_adapter(False, self.access(), extra_env={"TT_FAKE_SLEEP": "30"}, cancel=cancel, keep=kept)
+                    # Cancel after the fake CLI actually wrote its answer, even on a cold Mac.
+                    import tempfile
+                    with tempfile.TemporaryDirectory() as d:
+                        ready = Path(d) / "written"
+
+                        def cancel_after_write():
+                            for _ in range(500):
+                                if ready.exists() or cancel.wait(.02):
+                                    break
+                            cancel.set()
+
+                        worker = threading.Thread(target=cancel_after_write)
+                        worker.start()
+                        try:
+                            env = {"TT_FAKE_SLEEP": "30", "TT_FAKE_READY": str(ready)}
+                            self.run_adapter(False, self.access(), extra_env=env, cancel=cancel, keep=kept)
+                            self.assertTrue(ready.exists())
+                        finally:
+                            cancel.set()
+                            worker.join()
                 elif name == "the adapter raising":
                     from unittest.mock import patch
                     with patch.object(codex.CodexAdapter, "_run", side_effect=self._raise_after_the_tool_wrote_its_answer):
