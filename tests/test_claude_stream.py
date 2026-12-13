@@ -93,6 +93,14 @@ class ProtocolShapeTest(unittest.TestCase):
 
 
 class StreamSessionTest(FakeClaudeCase):
+    def test_exited_group_is_reaped_even_if_killpg_finds_nothing(self):
+        # The group can vanish after poll(), before a timeout/cancellation signal.
+        import subprocess
+        with subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True) as child:
+            with patch("timetrace.claude_stream.os.killpg", side_effect=ProcessLookupError):
+                StreamSession._terminate(child)
+            self.assertEqual(child.returncode, 0)
+
     def test_prompt_goes_over_stdin_after_initialize_and_the_run_ends_on_its_result(self):
         code, lines = self.run_session([[{"result": "ACK"}]], prompt="--settings={\"hooks\":{}}")
         self.assertEqual(code, 0)

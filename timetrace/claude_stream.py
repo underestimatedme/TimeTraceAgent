@@ -410,7 +410,10 @@ class StreamSession:
     def _terminate(proc: subprocess.Popen) -> None:
         try:
             os.killpg(proc.pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
+        except ProcessLookupError:
+            # poll() and killpg() can race a normal exit. Reap the child so the
+            # caller can report its actual status, even when the group is gone.
+            proc.wait(timeout=2)
             return
         try:
             proc.wait(timeout=2)

@@ -19,7 +19,8 @@ class ClaudeInteractiveTest(unittest.TestCase):
             fake.chmod(0o700)
             host = Host()
             expected = str(uuid.uuid4())
-            adapter = ClaudeAdapter({"bin": str(fake), "timeout_seconds": 7}, billing=StaticBilling(True, "test"))
+            # Allow a cold interpreter plus the real five-second idle grace.
+            adapter = ClaudeAdapter({"bin": str(fake), "timeout_seconds": 20}, billing=StaticBilling(True, "test"))
             result = adapter.work_session("initial", tmp, expected, str(root / "run.log"), threading.Event(),
                                           control=host, resuming=True, read_only=True)
             self.assertTrue(result.ok, result.error)

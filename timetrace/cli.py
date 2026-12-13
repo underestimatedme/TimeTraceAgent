@@ -1931,6 +1931,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="timetrace", description="刻迹 — quota-aware task queue for Claude Code and Codex")
     p.add_argument("--version", action="version", version="timetrace " + __version__)
     sub = p.add_subparsers(dest="cmd", required=True)
+    from timetrace import inspections
+    inspections.register(sub)
 
     s = sub.add_parser("status", help="quota buckets, reset countdowns, binding constraint")
     s.add_argument("--json", action="store_true")

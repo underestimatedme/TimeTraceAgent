@@ -199,10 +199,14 @@ class LeaseBoundedGateTest(FakeCliAgent):
 
     def test_a_probe_that_hangs_is_stopped_when_a_short_lease_ends(self):
         self.hang()
-        reason, took = self.gate(time.time() + 1.0)
+        # Count the actual launches at the parent. A heavily loaded Mac may
+        # stop the child before Python in the CLI fixture reaches its log.
+        with patch.object(billing.subprocess, "run", wraps=billing.subprocess.run) as launched:
+            reason, took = self.gate(time.time() + 1.0)
         self.assertEqual(reason, "lease_expired")
         self.assertLess(took, 1.0 + SLACK, "waited past the lease for the probe")
-        self.assertEqual(self.probes(), 1)
+        launched.assert_called_once()
+        self.assertEqual(launched.call_args.args[0], [str(self.cli), "auth", "status"])
         self.assertEqual(self.adapter.billing.last().reason, "auth_status_unavailable:TimeoutExpired")
 
     def test_a_fresh_lease_with_seconds_left_still_passes_a_quick_check(self):
