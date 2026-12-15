@@ -414,5 +414,103 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(len(self.db.list_events(type_="sample_failure")), 1)
 
 
+class RealWorktreeDeliveryTest(unittest.TestCase):
+    """The scheduler's success check against a real temporary git repository and worktree."""
+
+    def setUp(self):
+        import subprocess
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.repo, self.home = root / "repo", root / "home"
+        self.repo.mkdir()
+        self.git = lambda *a, cwd=None: subprocess.run(["git", *a], cwd=cwd or self.repo, check=True,
+                                                       capture_output=True, text=True).stdout
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.email", "t@example.com")
+        self.git("config", "user.name", "t")
+        (self.repo / ".gitignore").write_text("ignored.log\n")
+        (self.repo / "a.txt").write_text("a\n")
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "init")
+        self.db = Database(root / "timetrace.db")
+        self.cfg = {"interval_sec": 1, "jitter_sec": 0, "default_block_sleep_sec": 600,
+                    "circuit_breaker_failures": 3, "circuit_window_mins": 300, "hook_max_tasks": 5}
+        self.hooks = []
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def run_task(self, work):
+        from timetrace import worktree
+        task_id = self.db.add_task("do", str(self.repo), tool="claude", on_success="follow up")
+        holder = {}
+        test = self
+
+        class Adapter(FakeAdapter):
+            def start(self, prompt, cwd, session_id, log_file):
+                holder["cwd"] = cwd
+                work(Path(cwd), test.git)
+                return super().start(prompt, cwd, session_id, log_file)
+
+        out = scheduler.run_once(self.db, {"claude": Adapter("claude", [RunResult(ok=True)])}, self.cfg, self.home,
+                                 now=100, log=lambda s: None, ensure_worktree=worktree.ensure,
+                                 hook_runner=lambda *a: self.hooks.append(a), rng=lambda: 0.0, clock=lambda: 100)
+        return out, self.db.get_task(task_id), holder["cwd"]
+
+    def assert_held(self, out, task, cwd, name):
+        self.assertIn("failed", out)
+        self.assertEqual(task["state"], FAILED)
+        self.assertIn("重试", task["last_error"])
+        self.assertIn(name, task["last_error"])
+        self.assertTrue(task["session_id"])
+        self.assertTrue(Path(cwd).is_dir())
+        self.assertEqual(self.hooks, [])
+
+    def test_untracked_file_is_not_done(self):
+        out, task, cwd = self.run_task(lambda p, g: (p / "new.py").write_text("x"))
+        self.assert_held(out, task, cwd, "new.py")
+        self.assertTrue((Path(cwd) / "new.py").exists())
+
+    def test_staged_and_modified_are_not_done(self):
+        def work(p, g):
+            (p / "a.txt").write_text("changed\n")
+            (p / "b.txt").write_text("b\n")
+            g("add", "b.txt", cwd=p)
+        out, task, cwd = self.run_task(work)
+        self.assert_held(out, task, cwd, "a.txt")
+        self.assertIn("b.txt", task["last_error"])
+        self.assertIn("A  b.txt", self.git("status", "--short", cwd=cwd))
+
+    def test_committed_work_is_done_and_hook_runs(self):
+        def work(p, g):
+            (p / "c.txt").write_text("c\n")
+            g("add", ".", cwd=p)
+            g("commit", "-q", "-m", "work", cwd=p)
+        out, task, cwd = self.run_task(work)
+        self.assertEqual(task["state"], DONE)
+        self.assertEqual(len(self.hooks), 1)
+
+    def test_no_change_ignored_and_runner_output_are_done(self):
+        def work(p, g):
+            (p / "ignored.log").write_text("x")
+            (p / ".timetrace" / "out").mkdir(parents=True)
+            (p / ".timetrace" / "out" / "result.json").write_text("{}")
+        out, task, cwd = self.run_task(work)
+        self.assertEqual(task["state"], DONE)
+
+    def test_missing_metadata_is_not_done(self):
+        out, task, cwd = self.run_task(lambda p, g: (p / ".git").unlink())
+        self.assert_held(out, task, cwd, "无法核验")
+
+    def test_tampered_metadata_is_not_done(self):
+        out, task, cwd = self.run_task(lambda p, g: (p / ".git").write_text("gitdir: /nonexistent/elsewhere\n"))
+        self.assert_held(out, task, cwd, "无法核验")
+
+    def test_wrong_branch_is_not_done(self):
+        out, task, cwd = self.run_task(lambda p, g: g("checkout", "-q", "-b", "other", cwd=p))
+        self.assert_held(out, task, cwd, "无法核验")
+
+
 if __name__ == "__main__":
     unittest.main()

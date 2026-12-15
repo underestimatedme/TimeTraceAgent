@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from timetrace import hooks, limits, prerequisites, worktree
+from timetrace import hooks, inheritance, limits, prerequisites, worktree
 from timetrace.db import Database
 from timetrace.dispatch import (DispatchDenied, LockBusy, SlotLimits, ToolSlotBusy, acquire_job_slots, UnclearedOwner, adapter_dispatch_problem,
                            enforce_spawn_authority, spawn_authority)
@@ -305,6 +305,9 @@ def _dispatch_locked(db: Database, adapter: Any, tool: str, task: Dict[str, Any]
                 if dep and dep.get("branch") and dep.get("repo") == task["repo"]:
                     base = dep["branch"]  # build on the previous step's work
             wt, branch = ensure_worktree(task["repo"], task_id, home, base)
+        # Decide before launching the tool. Losing .git during execution must
+        # fail verification, even for a worktree supplied by another factory.
+        verify_delivery = ensure_worktree is worktree.ensure or (wt and (Path(wt) / ".git").exists())
     except Exception as exc:
         if stop is not None and stop.is_set():  # a terminal's Ctrl-C reaches git too: nothing ran, nothing failed
             return _Withheld("task %d → not started (stop requested)" % task_id)
@@ -379,6 +382,13 @@ def _dispatch_locked(db: Database, adapter: Any, tool: str, task: Dict[str, Any]
                                                           "reset_at": res.reset_at,
                                                           "blocked_until": until}, at=ended)
         return "task %d → blocked until %d" % (task_id, until)
+    if res.ok and verify_delivery:
+        undelivered = _undelivered_problem(task["repo"], wt, branch)
+        if undelivered:
+            # Fail through the normal path. Preserve the session and worktree
+            # for inspection, and never release a dependent or success hook.
+            res.ok = False
+            res.error = "交付未确认。%s。请检查保留的工作区 %s 后重试，原会话已保留。" % (undelivered, wt)
     if res.ok:
         db.finish_run(run_id, res.exit_code, blocked=False, summary=(res.output or "")[:500],
                       session_id=session_id, now=ended)
@@ -412,6 +422,19 @@ def _dispatch_locked(db: Database, adapter: Any, tool: str, task: Dict[str, Any]
     db.add_event(EV_TASK_FAILED, tool=tool, payload={"task_id": task_id, "run_id": run_id,
                                                      "reason": err[:500]}, at=ended)
     return "task %d → failed: %s" % (task_id, err[:120])
+
+
+def _undelivered_problem(repo: str, wt: str, branch: str) -> str:
+    """Verify the runner's metadata before invoking Git in a model-edited directory."""
+    try:
+        worktree.verify_metadata(wt, repo)
+        worktree.verify_branch(wt, branch)
+        dirty = inheritance.dirty_paths(wt)
+    except Exception as exc:
+        return "无法核验工作区或分支 (%s)" % str(exc)[:200]
+    if dirty:
+        return "分支 %s 仍有未提交的改动（%s）" % (branch, inheritance._named(dirty))
+    return ""
 
 
 def _stop_kwargs(stop: Optional[threading.Event], fn: Callable) -> Dict[str, Any]:
