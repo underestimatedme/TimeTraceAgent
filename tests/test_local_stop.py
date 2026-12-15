@@ -431,9 +431,12 @@ class UnrecordedExitTest(RealCliCase):
         alpha = self.add("alpha")
         child = self.add("child-of-alpha", "--after", str(alpha))
         bravo = self.add("bravo")
-        worktree = self.home / "worktrees" / "alpha"
-        worktree.mkdir(parents=True)
-        git("branch", "timetrace/alpha", cwd=self.repo)  # the child builds on its parent's branch
+        # On a confirmed retry the scheduler verifies the actual delivery
+        # branch before releasing the child, just as for a new run.
+        from timetrace.worktree import ensure
+
+        path, _ = ensure(str(self.repo), alpha, self.home, branch="timetrace/alpha")
+        worktree = Path(path)
         db = self.db()
         db.update_task(alpha, state=RUNNING, tool="claude", session_id="sess-old", worktree=str(worktree),
                        branch="timetrace/alpha")
