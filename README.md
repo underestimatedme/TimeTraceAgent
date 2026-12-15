@@ -4,6 +4,10 @@
 
 命令是 `timetrace`，短名 `tts`，保留兼容入口 `tta`，三者完全等价。Python 3.9+，目前支持 macOS；浏览器验收使用安装包声明的 Playwright 依赖，首次使用时下载 Chromium。Apache-2.0 许可（见 `LICENSE`）；安全问题请按 `SECURITY.md` 私下报告。
 
+## 0.6.22 本机队列交付检查
+
+任务结束时会核验 Git 工作区和分支。未提交的修改会保留，后续依赖任务继续等待。详见 [交付检查与重试](docs/releases/0.6.22.md)。
+
 ## 0.6.21 项目巡检记录
 
 `timetrace inspections` 将完整扫描点与逐条上报、建单、待复核证据分开保存。详见 [巡检及升级说明](docs/releases/0.6.21.md)。
