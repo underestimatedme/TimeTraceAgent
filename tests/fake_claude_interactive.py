@@ -25,6 +25,11 @@ for line in sys.stdin:
         # The CLI echoes what was sent, content included.
         reply({"type": "user", "uuid": data["uuid"], "isReplay": True, "session_id": session_id,
                "message": data.get("message")})
+        # The same echo with a leading space, and one cut off mid-line: neither may leave its content in the log.
+        echo = json.dumps({"type": "user", "isReplay": True, "session_id": session_id, "message": data.get("message")})
+        print(" " + echo, flush=True)
+        if "MEMORY" in echo:
+            print(echo[:echo.index("MEMORY") + 12], flush=True)  # cut inside the text
         continue
     reply({"type": "assistant", "session_id": session_id, "parent_tool_use_id": None,
            "message": {"content": [{"type": "thinking", "thinking": "Do not upload"},

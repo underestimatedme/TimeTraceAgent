@@ -25,8 +25,9 @@ class ClaudeInteractiveTest(unittest.TestCase):
                                           threading.Event(), control=host, resuming=True, read_only=True)
             self.assertTrue(result.ok, result.error)
             # The echoed message is acknowledged, and neither the log nor the kept output repeats it.
-            self.assertNotIn("MEMORY-MUST-NOT-BE-LOGGED", (root / "run.log").read_text())
-            self.assertNotIn("MEMORY-MUST-NOT-BE-LOGGED", result.output or "")
+            # (a leading space and a line cut off mid-text are covered too: "MEMORY-MUST" is in every echo of it)
+            self.assertNotIn("MEMORY-MUST", (root / "run.log").read_text())
+            self.assertNotIn("MEMORY-MUST", result.output or "")
             self.assertIn('"isReplay": true', (root / "run.log").read_text())
             self.assertEqual(host.session_id, expected)
             self.assertEqual(result.session_id, expected)
