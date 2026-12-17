@@ -45,7 +45,7 @@ from typing import Any, Dict, List, Optional, Sequence
 from timetrace import __version__, process
 from timetrace.dispatch import enforce_spawn_authority
 from timetrace.mcp_access import McpAccess, skip_note
-from timetrace.process import MAX_LOG_BYTES, StopRequest, ToolExitUnconfirmed, _shell_quote, child_env
+from timetrace.process import MAX_LOG_BYTES, StopRequest, ToolExitUnconfirmed, child_env, command_echo
 from timetrace.redact import _TIMETRACE_TOKEN, holds_timetrace_token, mask_structure, mask_timetrace_tokens, redact
 
 PROTOCOL_VERSION = 1
@@ -744,7 +744,7 @@ class AcpSession:
         stopping = isinstance(self.cancel_event, StopRequest)
         with open(self.log_file, "a", encoding="utf-8") as log:
             self._log = log
-            self._line("$ " + " ".join(_shell_quote(part) for part in self.cmd))
+            self._line(command_echo(self.cmd))
             # Right before the OS boundary, as run_streaming does: nothing is spawned once authority is gone.
             enforce_spawn_authority(self.cancel_event)
             try:

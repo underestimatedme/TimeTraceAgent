@@ -37,6 +37,13 @@ class CloudClientTest(unittest.TestCase):
         with self.assertRaises(CloudError):
             client.request("GET", "/x")
 
+    def test_claim_says_prompts_stay_out_of_logs(self):
+        seen = []
+        client = CloudClient("https://v", opener=lambda req, timeout: (seen.append(req) or Response(200, {"code": 0, "data": {}})))
+        client.claim("token")
+        self.assertTrue(seen[0].full_url.endswith("/runner/jobs/claim"))
+        self.assertEqual(json.loads(seen[0].data), {"wait_seconds": 0, "memory_version": 1})
+
     def test_renew_uses_attempt_endpoint(self):
         seen = []
         client = CloudClient("https://v", opener=lambda req, timeout: (seen.append(req) or Response(200, {"code": 0, "data": {}})))

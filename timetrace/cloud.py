@@ -256,7 +256,10 @@ class CloudClient:
         return self.request("POST", "/runner/quota/samples", {"samples": samples}, token)
 
     def claim(self, token: str) -> Optional[Dict[str, Any]]:
-        value = self.request("POST", "/runner/jobs/claim", {"wait_seconds": 0}, token)
+        # memory_version 1: this Agent keeps prompts out of its run logs and kept output (checks.py, claude_stream.py), so
+        # Valley may hand it a round sealed with project memory. Said on every claim: the inventory Valley holds can be
+        # an older Agent's.
+        value = self.request("POST", "/runner/jobs/claim", {"wait_seconds": 0, "memory_version": 1}, token)
         self._observe_server_clock(value)
         return value
 

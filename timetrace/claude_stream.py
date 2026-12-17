@@ -47,7 +47,7 @@ from timetrace import questions
 from timetrace.dispatch import enforce_spawn_authority
 from timetrace.redact import mask_structure, mask_timetrace_tokens
 from timetrace.remote_control import TIMEOUT_DENY
-from timetrace.process import MAX_CAPTURED_LINES, MAX_LOG_BYTES, _kill_group, _shell_quote, child_env
+from timetrace.process import MAX_CAPTURED_LINES, MAX_LOG_BYTES, _kill_group, child_env, command_echo
 
 INIT_REQUEST_ID = "timetrace-init"
 NO_HOST_DENY = "This run cannot ask anyone for permission; use a different approach or stop and explain."
@@ -223,13 +223,22 @@ class StreamSession:
             # then echoed back to Claude as approved).
             raw = line.rstrip("\n")
             msg = None
-            if raw.startswith("{"):
+            if raw.lstrip().startswith("{"):
                 try:
                     msg = json.loads(raw)
                 except ValueError:
                     msg = None
             masked = mask_structure(msg) if isinstance(msg, dict) else None
             shown = json.dumps(masked, ensure_ascii=False) if masked is not None else mask_timetrace_tokens(raw)
+            if isinstance(msg, dict) and msg.get("type") == "user" and msg.get("isReplay") is True:
+                # --replay-user-messages echoes what was sent (the task, its context and memory): the log and the kept
+                # lines note only that it arrived; the acknowledgement below still reads the message itself.
+                shown = json.dumps({"type": "user", "isReplay": True, "uuid": masked.get("uuid"),
+                                    "content": "<%d bytes not logged>" % len(raw.encode("utf-8"))}, ensure_ascii=False)
+            elif raw.lstrip().startswith("{") and not isinstance(msg, dict):
+                # A JSON event that does not parse (cut off, or not an object) may be an echo of what was sent: only its
+                # size is logged. on_unreadable below only notes that the stream was not read whole.
+                shown = "<%d bytes of unreadable stream output not logged>" % len(raw.encode("utf-8"))
             if raw.lstrip().startswith("{") and not isinstance(msg, dict) and self.on_unreadable is not None:
                 try:
                     self.on_unreadable(raw)
@@ -339,7 +348,7 @@ class StreamSession:
     def run(self) -> Tuple[int, List[str]]:
         run_env = child_env(self.drop_env, self.env)
         with open(self.log_file, "a", encoding="utf-8") as log:
-            log.write("$ " + " ".join(_shell_quote(part) for part in self.cmd) + "\n")
+            log.write(command_echo(self.cmd) + "\n")
             log.flush()
             enforce_spawn_authority(self.cancel_event)
             self._proc = proc = subprocess.Popen(
