@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 
 from timetrace.adapters import claude
-from timetrace.adapters.base import SAFETY_RULES
+from timetrace.adapters.base import REMOTE_GIT_RULES, SAFETY_RULES
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -132,9 +132,43 @@ class StreamCmdTest(unittest.TestCase):
         i = cmd.index("--disallowedTools")
         self.assertEqual(cmd[i + 1:i + 3], ["Bash(git push:*)", "Bash(git push*)"])
         self.assertEqual(cmd[cmd.index("--setting-sources") + 1], "user")
-        self.assertEqual(cmd[cmd.index("--append-system-prompt") + 1], SAFETY_RULES)
+        self.assertEqual(cmd[cmd.index("--append-system-prompt") + 1], REMOTE_GIT_RULES)
         # The prompt is never an argv element (it goes over stdin).
-        self.assertTrue(cmd[-1] == SAFETY_RULES or cmd[-2].startswith("--"))
+        self.assertTrue(cmd[-1] == REMOTE_GIT_RULES or cmd[-2].startswith("--"))
+
+    def test_remote_git_rules_keep_every_safety_rule_and_add_the_simple_command_guidance(self):
+        self.assertTrue(REMOTE_GIT_RULES.startswith(SAFETY_RULES))
+        for text in ("Read, Edit and Write", ".timetrace/out/result.json", "no mkdir", "its own separate Bash call",
+                     "git add -- notes.txt", 'git commit -m "Add notes"', "git rev-parse HEAD",
+                     "&&", "pipes", "redirects", "heredocs", "newlines", "substitution", "signature",
+                     "ask normally and wait for the user"):
+            self.assertIn(text, REMOTE_GIT_RULES)
+        resumed = claude.build_stream_cmd(self.cfg, resume="s1")
+        self.assertEqual(resumed[resumed.index("--append-system-prompt") + 1], REMOTE_GIT_RULES)
+
+    def test_the_guided_commands_are_allowed_by_the_local_judge_and_the_compound_one_still_asks(self):
+        import tempfile
+        from timetrace import approvals
+        with tempfile.TemporaryDirectory() as root:
+            for command in ("git add -- notes.txt", 'git commit -m "Add notes"', "git rev-parse HEAD"):
+                with self.subTest(command=command):
+                    self.assertIn(command, REMOTE_GIT_RULES)
+                    self.assertEqual(approvals.evaluate("Bash", {"command": command}, root).action, approvals.ALLOW)
+            for tool, tool_input in (("Write", {"file_path": ".timetrace/out/result.json", "content": "{}"}),
+                                     ("Edit", {"file_path": "notes.txt", "old_string": "a", "new_string": "b"})):
+                self.assertEqual(approvals.evaluate(tool, tool_input, root).action, approvals.ALLOW)
+            for command in ('git add -- notes.txt && git commit -m "Add notes"',
+                            "git add -- notes.txt && git commit -m 'a\n\nCo-Authored-By: x' && mkdir -p .timetrace/out && git rev-parse HEAD",
+                            "git rev-parse HEAD | cat", "git commit -m $(date)"):
+                with self.subTest(command=command):
+                    self.assertEqual(approvals.evaluate("Bash", {"command": command}, root).action, approvals.ASK)
+
+    def test_other_runs_keep_their_own_rules(self):
+        cfg = dict(self.cfg)
+        self.assertEqual(claude.build_cmd(cfg, "x", session_id="a")[-3:-1], ["--append-system-prompt", SAFETY_RULES])
+        folder = claude.build_stream_folder_cmd(cfg, "/ws", session_id="a")
+        self.assertNotIn(REMOTE_GIT_RULES, folder)
+        self.assertNotIn("Read, Edit and Write", " ".join(claude.build_chat_cmd(cfg, "x", session_id="a")))
 
     def test_resume_and_explicit_widening_are_kept(self):
         cmd = claude.build_stream_cmd(dict(self.cfg, permission_mode="bypassPermissions"), resume="s1")
