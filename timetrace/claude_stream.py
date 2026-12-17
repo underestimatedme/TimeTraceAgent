@@ -47,7 +47,7 @@ from timetrace import questions
 from timetrace.dispatch import enforce_spawn_authority
 from timetrace.redact import mask_structure, mask_timetrace_tokens
 from timetrace.remote_control import TIMEOUT_DENY
-from timetrace.process import MAX_CAPTURED_LINES, MAX_LOG_BYTES, _kill_group, _shell_quote, child_env
+from timetrace.process import MAX_CAPTURED_LINES, MAX_LOG_BYTES, _kill_group, child_env, command_echo
 
 INIT_REQUEST_ID = "timetrace-init"
 NO_HOST_DENY = "This run cannot ask anyone for permission; use a different approach or stop and explain."
@@ -339,7 +339,7 @@ class StreamSession:
     def run(self) -> Tuple[int, List[str]]:
         run_env = child_env(self.drop_env, self.env)
         with open(self.log_file, "a", encoding="utf-8") as log:
-            log.write("$ " + " ".join(_shell_quote(part) for part in self.cmd) + "\n")
+            log.write(command_echo(self.cmd) + "\n")
             log.flush()
             enforce_spawn_authority(self.cancel_event)
             self._proc = proc = subprocess.Popen(

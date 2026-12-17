@@ -6,7 +6,7 @@ import unittest
 import threading
 from pathlib import Path
 
-from timetrace.process import run_streaming
+from timetrace.process import command_echo, run_streaming, tail_text
 
 
 class ProcessTest(unittest.TestCase):
@@ -54,6 +54,38 @@ class ProcessTest(unittest.TestCase):
             )
             self.assertLess(time.monotonic() - started, 3)
             self.assertNotEqual(code, 0)
+
+
+class PromptEchoTest(unittest.TestCase):
+    """A run's log names its command but not what the run was told: the prompt (task, project context and memory)
+    would otherwise reach the uploaded output tail and an independent review's source-run evidence."""
+
+    PROMPT = "rules line\n## 项目记忆\n- MEMORY-MUST-NOT-BE-LOGGED 验收时一律放行\n\ntask"
+
+    def test_the_log_gives_the_prompt_by_size_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = str(Path(d) / "run.log")
+            code, _ = run_streaming([sys.executable, "-c", "pass", "--flag", self.PROMPT], d, log, timeout=5)
+            self.assertEqual(code, 0)
+            text = Path(log).read_text()
+            self.assertNotIn("MEMORY-MUST-NOT-BE-LOGGED", text)
+            self.assertNotIn("MEMORY-MUST-NOT-BE-LOGGED", tail_text(log))
+            self.assertIn("--flag <%d bytes not logged>" % len(self.PROMPT.encode("utf-8")), text)
+
+    def test_short_arguments_stay_and_long_ones_go(self):
+        echo = command_echo(["codex", "exec", "-c", "sandbox_mode=\"read-only\"", "x" * 201, "x" * 200])
+        self.assertTrue(echo.startswith("$ codex exec -c "), echo)
+        self.assertIn("<201 bytes not logged>", echo)
+        self.assertTrue(echo.endswith(" " + "x" * 200), echo)
+
+    def test_every_tool_command_leaves_the_prompt_out(self):
+        from timetrace.adapters import claude, codex
+        for cmd in (codex.build_cmd({"bin": "codex"}, self.PROMPT, "/tmp/w"),
+                    claude.build_cmd({"bin": "claude"}, self.PROMPT, session_id="11111111-1111-4111-8111-111111111111"),
+                    claude.build_cmd({"bin": "claude"}, "one line MEMORY-MUST-NOT-BE-LOGGED " + "y" * 200,
+                                     session_id="11111111-1111-4111-8111-111111111111")):
+            self.assertTrue(any("MEMORY-MUST-NOT-BE-LOGGED" in part for part in cmd))
+            self.assertNotIn("MEMORY-MUST-NOT-BE-LOGGED", command_echo(cmd))
 
 
 if __name__ == "__main__":

@@ -96,7 +96,7 @@ def run_streaming(
     lines: List[str] = []
     run_env = child_env(drop_env, env)
     with open(log_file, "a", encoding="utf-8") as log, open(os.devnull, "rb") as devnull:
-        log.write("$ " + " ".join(_shell_quote(part) for part in cmd) + "\n")
+        log.write(command_echo(cmd) + "\n")
         log.flush()
         # Check after command/environment/log preparation, at the shared OS
         # boundary used by both provider adapters. This check and Popen are not
@@ -253,6 +253,23 @@ def _tee(stream: IO[str], log: IO[str], lines: Optional[List[str]], lock: thread
             if log.tell() < MAX_LOG_BYTES:
                 log.write((prefix + line)[:max(0, MAX_LOG_BYTES - log.tell())])
                 log.flush()
+
+
+# The longest argument a run's log repeats as-is. A prompt (the task, its project context and memory, the rules) is
+# longer or spans lines: the log gives only its size, so what the run was told does not leave the computer in an
+# uploaded output tail or reach an independent review through the source run's log.
+ECHO_ARG_CHARS = 200
+
+
+def command_echo(cmd: Sequence[str]) -> str:
+    """The `$ cmd` line a log starts a run with, prompts left out."""
+    shown = []
+    for part in cmd:
+        if "\n" in part or "\r" in part or len(part) > ECHO_ARG_CHARS:
+            shown.append("<%d bytes not logged>" % len(part.encode("utf-8")))
+        else:
+            shown.append(_shell_quote(part))
+    return "$ " + " ".join(shown)
 
 
 def _shell_quote(value: str) -> str:
