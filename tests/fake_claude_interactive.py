@@ -22,7 +22,9 @@ for line in sys.stdin:
     reply({"type": "user", "uuid": str(uuid.uuid4()), "isReplay": True, "session_id": session_id})
     if messages == 1:
         reply({"type": "system", "subtype": "init", "session_id": session_id})
-        reply({"type": "user", "uuid": data["uuid"], "isReplay": True, "session_id": session_id})
+        # The CLI echoes what was sent, content included.
+        reply({"type": "user", "uuid": data["uuid"], "isReplay": True, "session_id": session_id,
+               "message": data.get("message")})
         continue
     reply({"type": "assistant", "session_id": session_id, "parent_tool_use_id": None,
            "message": {"content": [{"type": "thinking", "thinking": "Do not upload"},

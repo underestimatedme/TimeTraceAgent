@@ -78,6 +78,16 @@ class PromptEchoTest(unittest.TestCase):
         self.assertIn("<201 bytes not logged>", echo)
         self.assertTrue(echo.endswith(" " + "x" * 200), echo)
 
+    def test_a_check_output_never_starts_with_its_command(self):
+        from timetrace import checks
+        with tempfile.TemporaryDirectory() as d:
+            argv = [sys.executable, "-c", "print('check ran')", "--private-flag=PRIVATE-ARG", "z" * 250]
+            result = checks.run("unit", argv, d, str(Path(d) / "check.log"), timeout=10)
+            self.assertEqual(result.exit_code, 0)
+            self.assertTrue(result.output_tail.startswith("check ran"), result.output_tail)
+            self.assertNotIn("PRIVATE-ARG", result.output_tail)
+            self.assertNotIn(sys.executable, result.output_tail)
+
     def test_every_tool_command_leaves_the_prompt_out(self):
         from timetrace.adapters import claude, codex
         for cmd in (codex.build_cmd({"bin": "codex"}, self.PROMPT, "/tmp/w"),

@@ -21,9 +21,13 @@ class ClaudeInteractiveTest(unittest.TestCase):
             expected = str(uuid.uuid4())
             # Allow a cold interpreter plus the real five-second idle grace.
             adapter = ClaudeAdapter({"bin": str(fake), "timeout_seconds": 20}, billing=StaticBilling(True, "test"))
-            result = adapter.work_session("initial", tmp, expected, str(root / "run.log"), threading.Event(),
-                                          control=host, resuming=True, read_only=True)
+            result = adapter.work_session("initial\n- MEMORY-MUST-NOT-BE-LOGGED", tmp, expected, str(root / "run.log"),
+                                          threading.Event(), control=host, resuming=True, read_only=True)
             self.assertTrue(result.ok, result.error)
+            # The echoed message is acknowledged, and neither the log nor the kept output repeats it.
+            self.assertNotIn("MEMORY-MUST-NOT-BE-LOGGED", (root / "run.log").read_text())
+            self.assertNotIn("MEMORY-MUST-NOT-BE-LOGGED", result.output or "")
+            self.assertIn('"isReplay": true', (root / "run.log").read_text())
             self.assertEqual(host.session_id, expected)
             self.assertEqual(result.session_id, expected)
             self.assertEqual(host.replies, ["Public reply"])

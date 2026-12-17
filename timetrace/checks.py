@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Dict, List, Mapping, Optional, Sequence
 
 from timetrace.billing import billing_env_keys
-from timetrace.process import SECRET_ENV_NAME, _shell_quote, run_streaming, tail_text
+from timetrace.process import SECRET_ENV_NAME, command_echo, run_streaming, tail_text
 from timetrace.redact import redact
 
 NAME = re.compile(r"[a-z0-9_-]{1,40}")
@@ -108,7 +108,7 @@ def run(name: str, argv: Sequence[str], cwd: str, log_file: str, cancel_event=No
     duration = time.monotonic() - started
     timed_out = duration >= timeout and code != 0
     tail = tail_text(log_file, OUTPUT_TAIL_BYTES + 4096)
-    header = "$ " + " ".join(_shell_quote(part) for part in argv) + "\n"
+    header = command_echo(list(argv)) + "\n"
     if tail.startswith(header):
         # The whole log fits: drop run_streaming's "$ <command>" header.
         tail = tail[len(header):]

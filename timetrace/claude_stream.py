@@ -230,6 +230,11 @@ class StreamSession:
                     msg = None
             masked = mask_structure(msg) if isinstance(msg, dict) else None
             shown = json.dumps(masked, ensure_ascii=False) if masked is not None else mask_timetrace_tokens(raw)
+            if isinstance(msg, dict) and msg.get("type") == "user" and msg.get("isReplay") is True:
+                # --replay-user-messages echoes what was sent (the task, its context and memory): the log and the kept
+                # lines note only that it arrived; the acknowledgement below still reads the message itself.
+                shown = json.dumps({"type": "user", "isReplay": True, "uuid": msg.get("uuid"),
+                                    "content": "<%d bytes not logged>" % len(raw.encode("utf-8"))}, ensure_ascii=False)
             if raw.lstrip().startswith("{") and not isinstance(msg, dict) and self.on_unreadable is not None:
                 try:
                     self.on_unreadable(raw)
