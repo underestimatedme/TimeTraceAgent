@@ -1148,11 +1148,24 @@ class Agent:
             return "interactivity_unavailable"
         return ""
 
-    def _renew(self, claim, adapter, deadline, gate=None, control=None, hold_input=None):
+    @staticmethod
+    def _transient_cloud_error(exc) -> bool:
+        """True only for a clearly temporary network failure: a connection or
+        timeout OSError, or HTTP 502/503/504. Any other HTTP answer (401, 403,
+        409, ...) is a decision by Valley and never counts."""
+        if isinstance(exc, CloudError):
+            return exc.status in (502, 503, 504)
+        if isinstance(exc, (PermissionError, FileNotFoundError, FileExistsError,
+                            IsADirectoryError, NotADirectoryError)):
+            return False  # a local file problem, not a network outage
+        return isinstance(exc, OSError) and not hasattr(exc, "code")  # urllib HTTPError carries a status
+
+    def _renew(self, claim, adapter, deadline, gate=None, control=None, hold_input=None, transient=None):
         """`gate(deadline)` → block reason; default: the AI job gate. A
         protocol-2 response's controls[] / approvals[] go to `control`; appended
         instructions stay with Valley while `hold_input()` (the gate passed on a
-        reused login answer, see _renew_running)."""
+        reused login answer, see _renew_running). A `transient` list receives
+        True when the request failed with a temporary network error."""
         job = claim["job"]
         session = bool(job.get("work_session_id"))
         gate = gate or (lambda at: self._gate(adapter, job, at))
@@ -1166,9 +1179,18 @@ class Agent:
         answer = []
         def request():
             try:
-                answer.append(self.cloud.renew(self.access_token(), claim["attempt_id"], claim["lease_epoch"]))
-            except Exception as exc:
-                self._note_cloud_error(exc, "renew")
+                # Fetching the token is local work: its failures are never a network outage.
+                try:
+                    token = self.access_token()
+                except Exception as exc:
+                    self._note_cloud_error(exc, "renew")
+                    return
+                try:
+                    answer.append(self.cloud.renew(token, claim["attempt_id"], claim["lease_epoch"]))
+                except Exception as exc:
+                    if transient is not None and self._transient_cloud_error(exc):
+                        transient.append(True)
+                    self._note_cloud_error(exc, "renew")
             finally:
                 done.set()
         # A blocked HTTP/credential call must not hold the writer past expiry.
@@ -2254,7 +2276,18 @@ class Agent:
                         break
                     except TimeoutError:
                         if not reason:
-                            deadline, reason = self._renew(claim, adapter, deadline, gate)
+                            temporary = []
+                            previous = deadline
+                            deadline, reason = self._renew(claim, adapter, deadline, gate, transient=temporary)
+                            left = previous - time.time()
+                            if (reason == "lease renewal failed" and temporary and deadline == previous
+                                    and left > RENEW_HOLD_MARGIN_SECONDS and not self._stop.is_set()
+                                    and not self._stop_reason() and not cancel_event.is_set()
+                                    and job.get("desired_action") != "cancel" and job.get("status") != "cancelled"):
+                                # Same deadline, no extension: the next heartbeat asks again.
+                                self.log("job %s: renewal held (%s); retrying, %.0fs of lease left"
+                                         % (job_id, reason, left))
+                                reason = ""
                             if reason:
                                 cancel_event.set()
             reason = reason or self._cancel_reason(cancel_event) or gate(deadline)

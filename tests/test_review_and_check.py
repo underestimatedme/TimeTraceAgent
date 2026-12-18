@@ -2,6 +2,7 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -419,6 +420,113 @@ class CheckJobTest(Base):
         outcome, done = self.run_check(desired_action="cancel")
         self.assertEqual(done["type"], "cancelled")
         self.assertFalse(marker.exists())
+
+
+class CheckRenewalTest(Base):
+    """In-run renewal through _run_leased_tracked (planning, check ...): only a
+    temporary network error with lease to spare is retried; the deadline never moves."""
+
+    def run_with_renew_error(self, error, first_fails=False, margin=None):
+        # A marker of its own for every run: subtests must not share one appended file.
+        self.runs = getattr(self, "runs", 0) + 1
+        self.marker = self.d / ("ran-%d" % self.runs)
+        self.db.save_check("ws1", "unit", ["sh", "-c", 'echo x >> "$0"; sleep 0.6', str(self.marker)])
+        self.cloud = Cloud({"kind": "check", "check_name": "unit", "branch_name": BRANCH,
+                            "provider": "", "tool_profile_id": ""})
+        self.renewals = 0
+        def renew(token, attempt_id, epoch):
+            self.renewals += 1
+            if self.renewals == (1 if first_fails else 2):
+                raise error
+            return {"lease_expires_at": lease()}
+        self.cloud.renew = renew
+        agent = self.agent(heartbeat_interval=.05)
+        if margin is None:
+            return agent.run_once()
+        with patch("timetrace.agent.RENEW_HOLD_MARGIN_SECONDS", margin):
+            return agent.run_once()
+
+    def test_temporary_network_errors_are_retried_at_the_next_heartbeat(self):
+        from timetrace.cloud import CloudError
+        for error in (ConnectionRefusedError(61, "refused"), ConnectionResetError(54, "reset"),
+                      TimeoutError("timed out"), OSError("network down"),
+                      CloudError("bad gateway", status=502), CloudError("unavailable", status=503),
+                      CloudError("gateway timeout", status=504)):
+            with self.subTest(error=repr(error)):
+                self.assertEqual(self.run_with_renew_error(error), "job r1 → check passed")
+                self.assertEqual(self.marker.read_text().count("x"), 1, "never run twice")
+                self.assertGreater(self.renewals, 2, "the next heartbeat renewed again")
+
+    def test_a_hard_refusal_still_fences(self):
+        from timetrace.cloud import CloudError
+        for status in (401, 403, 409):
+            with self.subTest(status=status):
+                outcome = self.run_with_renew_error(CloudError("refused", status=status))
+                self.assertIn("fenced (lease renewal failed)", outcome)
+
+    def test_local_errors_are_not_network_outages(self):
+        # A file error from the network call itself, and any local error from
+        # fetching the token, is not a temporary network failure.
+        for error in (PermissionError(13, "denied"), FileNotFoundError(2, "missing"),
+                      IsADirectoryError(21, "dir"), NotADirectoryError(20, "not dir")):
+            with self.subTest(where="network", error=repr(error)):
+                outcome = self.run_with_renew_error(error)
+                self.assertIn("fenced (lease renewal failed)", outcome)
+
+    def test_a_local_token_error_is_not_retried(self):
+        from timetrace.cloud import CloudError
+        for error in (PermissionError(13, "denied"), FileNotFoundError(2, "missing"),
+                      ConnectionRefusedError(61, "looks like a network error"), OSError("disk"),
+                      CloudError("bad gateway", status=502)):
+            with self.subTest(error=repr(error)):
+                self.marker = self.d / "ran-token"
+                self.marker.unlink(missing_ok=True)
+                self.db.save_check("ws1", "unit", ["sh", "-c", 'echo x >> "$0"; sleep 0.6', str(self.marker)])
+                self.cloud = Cloud({"kind": "check", "check_name": "unit", "branch_name": BRANCH,
+                                    "provider": "", "tool_profile_id": ""})
+                self.renewals = 0
+                def renew(token, attempt_id, epoch):
+                    self.renewals += 1
+                    return {"lease_expires_at": lease()}
+                self.cloud.renew = renew
+                agent = self.agent(heartbeat_interval=.05)
+                def token():
+                    # Only the token fetch made by the renewal request fails, from the second renewal on.
+                    caller = sys._getframe(1).f_code
+                    if caller.co_name == "request" and caller.co_filename.endswith("agent.py") \
+                            and self.renewals >= 1:
+                        raise error
+                    return "token"
+                agent.access_token = token
+                outcome = agent.run_once()
+                self.assertIn("fenced (lease renewal failed)", outcome)
+
+    def test_too_little_lease_left_still_fences(self):
+        outcome = self.run_with_renew_error(ConnectionRefusedError(61, "refused"), margin=120.0)
+        self.assertIn("fenced (lease renewal failed)", outcome)
+
+    def test_the_first_renewal_is_not_relaxed(self):
+        outcome = self.run_with_renew_error(ConnectionRefusedError(61, "refused"), first_fails=True)
+        self.assertIn("lease renewal failed", outcome)
+        self.assertFalse(self.marker.exists(), "the check never started")
+
+    def test_a_stop_during_a_temporary_failure_still_stops(self):
+        error = ConnectionRefusedError(61, "refused")
+        self.db.save_check("ws1", "unit", ["sleep", "30"])
+        self.cloud = Cloud({"kind": "check", "check_name": "unit", "branch_name": BRANCH})
+        agent = self.agent(heartbeat_interval=.05)
+        calls = []
+        def renew(token, attempt_id, epoch):
+            calls.append(1)
+            if len(calls) == 2:
+                agent.stop()
+                raise error
+            return {"lease_expires_at": lease()}
+        self.cloud.renew = renew
+        started = time.monotonic()
+        outcome = agent.run_once()
+        self.assertTrue("runner_stopped" in outcome or "fenced" in outcome, outcome)
+        self.assertLess(time.monotonic() - started, 5, "the 30s check was killed, not waited for")
 
 
 class CheckRunTest(unittest.TestCase):

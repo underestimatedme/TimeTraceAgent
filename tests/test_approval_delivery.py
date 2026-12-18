@@ -145,7 +145,9 @@ class DeliveryBase(Base):
             setattr(m, n, v)
         super().tearDown()
 
-    def run_job(self, cloud, after_resolved=None, ask_after=ASK_AFTER):
+    def run_job(self, cloud, after_resolved=None, ask_after=ASK_AFTER, first_outage=0):
+        """first_outage: seconds Valley refuses connections, counted from the moment the first approval is emitted
+        (not from before the job, which would also count the repo preparation time)."""
         emitted, test = self.emitted, self
 
         class Asking(Adapter):
@@ -153,6 +155,8 @@ class DeliveryBase(Base):
 
             def start(self, prompt, cwd, session_id, log_file, cancel_event=None, control=None):
                 emitted["first"] = time.monotonic()
+                if first_outage:
+                    cloud.down_until = emitted["first"] + first_outage
                 control.permission(REQUESTS[0], threading.Event())
                 emitted["resolved"] = time.monotonic()
                 if after_resolved:
@@ -327,9 +331,9 @@ class QuietRetryAndShutdownTest(DeliveryBase):
         self.assert_valley_state_is_exact(cloud)
 
     def test_temporary_outage_is_retried_without_a_new_event_on_the_existing_backoff(self):
-        cloud = ValleyModel(); cloud.down_until = time.monotonic() + S(12.0)
-        self.run_job(cloud, ask_after=S(0.5))
-        first = cloud.persisted[2]                                   # the first approval request
+        cloud = ValleyModel()
+        self.run_job(cloud, ask_after=S(0.5), first_outage=S(12.0))
+        first = cloud.persisted[2]                                 # the first approval request
         began = self.emitted["first"]
         self.assertGreaterEqual(first - began, S(12.0) - .05, "cannot be delivered while Valley refuses connections")
         self.assertLessEqual(first - began, S(12.0) + S(30.0) + S(2.0), "stranded: no new event, decision or TTL should be needed")

@@ -2,6 +2,7 @@ import json
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -29,10 +30,21 @@ class CodexInteractiveTest(unittest.TestCase):
             fake.chmod(0o700)
             cancel = threading.Event()
             host = Host()
-            host.attach_interactive = lambda _: cancel.set()
-            adapter = CodexAdapter({"bin": str(fake), "timeout_seconds": 3}, billing=StaticBilling(True, "test"))
+            cancelled_at: list = []
+
+            def request_cancel(_send):
+                cancelled_at.append(time.monotonic())
+                cancel.set()
+
+            host.attach_interactive = request_cancel
+            # Allow a cold Python interpreter for initialize (as the Claude test does); the
+            # cancel itself must still finish within the original three seconds, measured below.
+            adapter = CodexAdapter({"bin": str(fake), "timeout_seconds": 20}, billing=StaticBilling(True, "test"))
             result = adapter.work_session("initial", tmp, "old-thread", str(root / "run.log"),
                                           cancel, control=host, resuming=True, read_only=False)
+            returned_at = time.monotonic()
+            self.assertEqual(len(cancelled_at), 1)
+            self.assertLess(returned_at - cancelled_at[0], 3)
             self.assertFalse(result.ok)
             self.assertEqual(result.session_id, "old-thread")
             self.assertEqual(json.loads((root / "interrupt.json").read_text()),
