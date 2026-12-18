@@ -4,6 +4,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from timetrace.agent import RESUME_PROMPT, Agent
 from timetrace.db import Database
@@ -92,6 +93,105 @@ class RunningEventTest(Base):
         self.assertEqual(self.agent(cloud, Waits()).run_once(), "job j1 → awaiting_review")
         self.assertTrue(seen.is_set(), "running was only sent after the run ended")
         self.assertEqual([e["type"] for e in self.events(cloud)], ["running", "completed"])
+
+
+class TerminalDeliveryAfterLocksTest(Base):
+    """A finished Git task is durable in the outbox, then its locks are released,
+    and only then does the (possibly blocking) completed upload happen."""
+
+    def cloud_probing_locks(self, agent_box, fail_first=False):
+        from timetrace.dispatch import LockBusy, plan_lock
+        probes = []
+
+        class Cloud(ControlCloud):
+            def append_events(cloud, token, job_id, attempt_id, epoch, events):
+                if any(e["type"] == "completed" for e in events):
+                    agent = agent_box[0]
+                    free = True
+                    try:
+                        slot = agent._acquire_slot("codex")
+                        slot.release()
+                        plan = plan_lock(agent.home, "p1").acquire()
+                        plan.release()
+                    except LockBusy:
+                        free = False
+                    probes.append(free)
+                    if fail_first and len(probes) == 1:
+                        raise OSError("upload failed")
+                return super().append_events(token, job_id, attempt_id, epoch, events)
+        return Cloud([{"id": "j1", "plan_id": "p1"}]), probes
+
+    def test_completed_is_sent_with_no_lock_held(self):
+        box = []
+        cloud, probes = self.cloud_probing_locks(box)
+        adapter = Adapter()
+        adapter.start = lambda *a, **k: RunResult(exit_code=0, ok=True, output="done", session_id="s1")
+        agent = self.agent(cloud, adapter)
+        box.append(agent)
+        self.assertEqual(agent.run_once(), "job j1 → awaiting_review")
+        self.assertEqual(probes, [True])
+        self.assertEqual([e["type"] for e in self.events(cloud)], ["running", "completed"])
+
+    def test_failed_upload_stays_queued_and_is_sent_later_without_rerun(self):
+        box = []
+        cloud, probes = self.cloud_probing_locks(box, fail_first=True)
+        adapter = Adapter()
+        runs = []
+        def start(*a, **k):
+            runs.append(1)
+            return RunResult(exit_code=0, ok=True, output="done", session_id="s1")
+        adapter.start = start
+        agent = self.agent(cloud, adapter)
+        box.append(agent)
+        self.assertEqual(agent.run_once(), "job j1 → awaiting_review")
+        self.assertNotIn("completed", [e["type"] for e in self.events(cloud)])
+        # The failed upload is durably pending, not lost: the completed event is
+        # still in the outbox, unsent, with a retry time after the failure.
+        # "running" may already have been sent, or may still be queued in the same
+        # batch as "completed" (a fast task): sent + unsent together are exactly
+        # running then completed, and the last unsent row is always completed.
+        sent = [e["type"] for e in self.events(cloud)]
+        pending_rows = self.db.pending_remote_events()
+        pending = [row["payload"]["type"] for row in pending_rows]
+        self.assertEqual(sent + pending, ["running", "completed"])
+        self.assertEqual(pending[-1], "completed")
+        last = pending_rows[-1]
+        job_id, attempt_id, lease_epoch = last["job_id"], last["attempt_id"], last["lease_epoch"]
+        retry = self.db.remote_event_retry(job_id, attempt_id, lease_epoch)
+        self.assertIsInstance(retry, dict)
+        self.assertGreater(retry["retry_at"], time.time())
+        # Inside the failure backoff window an immediate flush sends nothing.
+        agent.flush_outbox()
+        self.assertNotIn("completed", [e["type"] for e in self.events(cloud)])
+        self.assertEqual(probes, [True])
+        # Past the real backoff window, one flush resends it exactly once.
+        with patch("timetrace.agent.time.time", return_value=retry["retry_at"] + 1):
+            agent.flush_outbox()
+        self.assertEqual([e["type"] for e in self.events(cloud)], ["running", "completed"])
+        self.assertEqual(probes, [True, True])
+        self.assertEqual(self.db.pending_remote_events(), [])
+        self.assertEqual(len(runs), 1)  # delivered without running the task again
+        self.assertEqual(agent.run_once(), "idle")  # nothing left to claim or resend
+        self.assertEqual(len(self.events(cloud)), 2)
+        self.assertEqual(probes, [True, True])
+        self.assertEqual(len(runs), 1)
+
+    def test_locks_stay_held_while_the_tool_runs(self):
+        from timetrace.dispatch import LockBusy
+        box, held = [], []
+        cloud = ControlCloud([{"id": "j1", "plan_id": "p1"}])
+        class Probe(Adapter):
+            def start(self, prompt, cwd, session_id, log_file, cancel_event=None):
+                try:
+                    box[0]._acquire_slot("codex").release()
+                    held.append(False)
+                except LockBusy:
+                    held.append(True)
+                return RunResult(exit_code=0, ok=True, output="done", session_id=session_id)
+        agent = self.agent(cloud, Probe())
+        box.append(agent)
+        agent.run_once()
+        self.assertEqual(held, [True])
 
 
 class InterruptTest(Base):

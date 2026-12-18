@@ -1044,6 +1044,7 @@ class Agent:
             plan.release()
             slot.release()
             return "job %s → deferred (workspace busy)" % job_id + ("; " + str(exc) if isinstance(exc, UnclearedOwner) else "")
+        deliver_after_release = []  # _execute_tracked appends when a terminal event waits for the locks to go
         try:
             # Another job for this Plan may have finished between claim and
             # lock acquisition. Recovery evidence is authoritative only here.
@@ -1085,11 +1086,18 @@ class Agent:
                     self._report(claim, [{"seq": 1, "type": "failed", "message": "project directory preparation failed"}])
                     self.db.update_remote_claim(job_id, "reported")
                     return "job %s → rejected (project directory preparation failed)" % job_id
-            return self._execute(claim, workspace, adapter, checkpoint, plan_key, log_file, deadline, ws_lock)
+            return self._execute(claim, workspace, adapter, checkpoint, plan_key, log_file, deadline, ws_lock,
+                                 deliver_after_release)
         finally:
             ws_lock.release()
             plan.release()
             slot.release()
+            if deliver_after_release:
+                try:
+                    self.flush_outbox()  # failures stay queued for the next flush
+                except Exception:
+                    pass
+                self.maintain(force=True)
 
     @staticmethod
     def _deadline(lease):
@@ -1268,7 +1276,8 @@ class Agent:
             self.log(outcome)
         return outcome
 
-    def _execute(self, claim, workspace, adapter, checkpoint, plan_key, log_file, deadline, ws_lock=None):
+    def _execute(self, claim, workspace, adapter, checkpoint, plan_key, log_file, deadline, ws_lock=None,
+                 deliver_after_release=None):
         job = claim["job"]
         job_id = job["id"]
         resuming = checkpoint is not None
@@ -1306,7 +1315,7 @@ class Agent:
         try:
             return self._execute_tracked(claim, workspace, adapter, checkpoint, plan_key, log_file,
                                          deadline, ws_lock, cancel_event, resuming, session_id,
-                                         execution_job, local_id, control)
+                                         execution_job, local_id, control, deliver_after_release)
         finally:
             control.close()
             pump.stop()
@@ -1402,7 +1411,8 @@ class Agent:
         return access
 
     def _execute_tracked(self, claim, workspace, adapter, checkpoint, plan_key, log_file, deadline,
-                         ws_lock, cancel_event, resuming, session_id, execution_job, local_id, control=None):
+                         ws_lock, cancel_event, resuming, session_id, execution_job, local_id, control=None,
+                         deliver_after_release=None):
         job = claim["job"]
         job_id = job["id"]
         running_announced = False
@@ -2061,10 +2071,15 @@ class Agent:
                 self._attach_run_facts(event, result, workspace["path"], left_out, resuming,
                                        changes_partial=bool(work_session and resuming and not job.get("input_head")))
         event["observed_at"] = observed_end
-        self._report(claim, [usage.attach(event, result)])
+        # Persist the result under the execution locks. A completed Git task can
+        # release them before the worker makes a potentially blocking upload.
+        defer_upload = outcome == "awaiting_review" and not in_folder and deliver_after_release is not None
+        self._report(claim, [usage.attach(event, result)], flush=not defer_upload)
         self.db.update_remote_claim(job_id, "reported")
-        # A finished run changed the quota picture: refresh it right away.
-        self.maintain(force=True)
+        if defer_upload:
+            deliver_after_release.append(job_id)
+        else:
+            self.maintain(force=True)
         return "job %s → %s" % (job_id, outcome)
 
     @staticmethod
