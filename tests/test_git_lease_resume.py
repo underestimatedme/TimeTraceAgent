@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from test_agent import Adapter, FakeCloud, init_repo
+from tests.test_agent import Adapter, FakeCloud, init_repo
 from timetrace.agent import Agent
 from timetrace.db import Database
 from timetrace.models import RunResult
