@@ -47,7 +47,7 @@ from timetrace import questions
 from timetrace.dispatch import enforce_spawn_authority
 from timetrace.redact import mask_structure, mask_timetrace_tokens
 from timetrace.remote_control import TIMEOUT_DENY
-from timetrace.process import MAX_CAPTURED_LINES, MAX_LOG_BYTES, _kill_group, child_env, command_echo
+from timetrace.process import MAX_CAPTURED_LINES, MAX_LOG_BYTES, _group_emptied, _kill_group, child_env, command_echo
 
 INIT_REQUEST_ID = "timetrace-init"
 NO_HOST_DENY = "This run cannot ask anyone for permission; use a different approach or stop and explain."
@@ -374,12 +374,14 @@ class StreamSession:
                 except Exception:
                     pass
             started = time.monotonic()
+            cancelled_here = False
             try:
                 while proc.poll() is None:
                     if self._ended.is_set():
                         self._terminate(proc)
                         break
                     if self.cancel_event is not None and self.cancel_event.wait(.1):
+                        cancelled_here = True
                         self._terminate(proc)
                         break
                     if self.cancel_event is None:
@@ -408,6 +410,9 @@ class StreamSession:
                 for finish in list(self._user_acks.values()):
                     finish("uncertain")
                 self._user_acks.clear()
+                if (cancelled_here and proc.returncode in (-signal.SIGTERM, -signal.SIGKILL)
+                        and hasattr(self.cancel_event, "git_stopped")):
+                    self.cancel_event.git_stopped = not out.is_alive() and _group_emptied(proc)
                 proc.stdout.close()
                 proc.stderr.close()
                 log.write("--- exit %s ---\n" % proc.returncode)

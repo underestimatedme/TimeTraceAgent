@@ -22,6 +22,23 @@ SAFETY_RULES = (
     " that directory is never committed.\n"
 )
 
+# Added only for a remote Claude task run in a git worktree (build_stream_cmd, resume included), where
+# every command is judged by the local approval rules and a chained or piped one is asked about.
+# Guidance only: it widens nothing, and a step that really needs more permission still waits for the user.
+REMOTE_GIT_RULES = SAFETY_RULES + (
+    "Working style for this run:\n"
+    "- Use the Read, Edit and Write tools for files, including `.timetrace/out/result.json`"
+    " (that directory already exists: no mkdir).\n"
+    "- Avoid the shell where a dedicated tool does the job. When Git is needed, give each simple command its own"
+    " separate Bash call, in order, e.g. `git add -- notes.txt`, then `git commit -m \"Add notes\"`,"
+    " then, if you need the id, `git rev-parse HEAD`.\n"
+    "- Never join commands in one Bash call: no &&, ||, ; or other chaining, no pipes, redirects, heredocs,"
+    " newlines, or command substitution.\n"
+    "- Keep the commit message a short single line of plain text, with no signature or trailer lines"
+    " and no special characters.\n"
+    "- If a step truly needs a permission beyond this, ask normally and wait for the user.\n"
+)
+
 WORK_SESSION_RULES = SAFETY_RULES + (
     "In your final reply, summarize the changes and mention the checks you actually ran and their outcomes. "
     "If you could not run a check, say so.\n"

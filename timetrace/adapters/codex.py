@@ -747,6 +747,7 @@ class CodexAdapter(ToolAdapter):
         res.commands = commands.total()
         # Every Codex exec run (task, resume, folder, chat, review, plan, import) passes here.
         res.session_id = watch.thread_id or res.session_id
+        res.editor_only = bool(code < 0 and watch.thread_id and commands.editor_only and res.commands is not None)
         if res.usage is not None and not res.usage.get("model"):
             try:
                 res.usage["model"] = thread_model(watch.thread_id or resume)

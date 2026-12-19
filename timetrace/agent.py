@@ -850,7 +850,8 @@ class Agent:
             if self.disk_blocked():
                 return "disk_full"
             token = self.access_token()
-            claim = self.cloud.claim(token)
+            offers = self.db.git_resume_offers()
+            claim = self.cloud.claim(token, git_resume=offers) if offers else self.cloud.claim(token)
         except CloudError as exc:
             if exc.status == 401:
                 self._on_revoked()
@@ -1044,6 +1045,7 @@ class Agent:
             plan.release()
             slot.release()
             return "job %s → deferred (workspace busy)" % job_id + ("; " + str(exc) if isinstance(exc, UnclearedOwner) else "")
+        deliver_after_release = []  # _execute_tracked appends when a terminal event waits for the locks to go
         try:
             # Another job for this Plan may have finished between claim and
             # lock acquisition. Recovery evidence is authoritative only here.
@@ -1052,6 +1054,23 @@ class Agent:
             except (TypeError, ValueError, KeyError):
                 return self._blocked(claim, plan_key, "checkpoint unreadable; manual recovery required", event_type="failed")
             latest = self.db.get_remote_claim(job_id)
+            if "git_resume_attempt_id" in claim:
+                prior = claim["git_resume_attempt_id"]
+                valid = (not checkpoint and not work_session and kind == "task" and job.get("plan_id")
+                         and existing and existing["state"] == "fenced" and existing["lease_epoch"] == 1
+                         and prior == existing["attempt_id"] and claim["lease_epoch"] == 2
+                         and claim["attempt_id"] != prior and existing["prompt"] == job["prompt"]
+                         and existing["workspace_id"] == job["workspace_id"]
+                         and existing["tool_id"] == job["tool_profile_id"] and not job.get("recovery_confirmed")
+                         and not job.get("resume_of_job_id") and latest["attempt_id"] == claim["attempt_id"])
+                try:
+                    saved = self.db.take_git_resume(job_id, prior) if valid else None
+                except (TypeError, ValueError, KeyError):
+                    saved = None
+                if (not saved or saved.job_id != job_id or saved.attempt_id != prior
+                        or saved.reason != "lease_interrupted" or saved.plan_id != plan_key):
+                    return self._blocked(claim, plan_key, "checkpoint lease identity mismatch", event_type="failed")
+                checkpoint = saved
             if checkpoint:
                 if checkpoint.plan_id != plan_key:
                     reason = "checkpoint plan identity differs from stored key"
@@ -1085,11 +1104,18 @@ class Agent:
                     self._report(claim, [{"seq": 1, "type": "failed", "message": "project directory preparation failed"}])
                     self.db.update_remote_claim(job_id, "reported")
                     return "job %s → rejected (project directory preparation failed)" % job_id
-            return self._execute(claim, workspace, adapter, checkpoint, plan_key, log_file, deadline, ws_lock)
+            return self._execute(claim, workspace, adapter, checkpoint, plan_key, log_file, deadline, ws_lock,
+                                 deliver_after_release)
         finally:
             ws_lock.release()
             plan.release()
             slot.release()
+            if deliver_after_release:
+                try:
+                    self.flush_outbox()  # failures stay queued for the next flush
+                except Exception:
+                    pass
+                self.maintain(force=True)
 
     @staticmethod
     def _deadline(lease):
@@ -1140,11 +1166,24 @@ class Agent:
             return "interactivity_unavailable"
         return ""
 
-    def _renew(self, claim, adapter, deadline, gate=None, control=None, hold_input=None):
+    @staticmethod
+    def _transient_cloud_error(exc) -> bool:
+        """True only for a clearly temporary network failure: a connection or
+        timeout OSError, or HTTP 502/503/504. Any other HTTP answer (401, 403,
+        409, ...) is a decision by Valley and never counts."""
+        if isinstance(exc, CloudError):
+            return exc.status in (502, 503, 504)
+        if isinstance(exc, (PermissionError, FileNotFoundError, FileExistsError,
+                            IsADirectoryError, NotADirectoryError)):
+            return False  # a local file problem, not a network outage
+        return isinstance(exc, OSError) and not hasattr(exc, "code")  # urllib HTTPError carries a status
+
+    def _renew(self, claim, adapter, deadline, gate=None, control=None, hold_input=None, transient=None):
         """`gate(deadline)` → block reason; default: the AI job gate. A
         protocol-2 response's controls[] / approvals[] go to `control`; appended
         instructions stay with Valley while `hold_input()` (the gate passed on a
-        reused login answer, see _renew_running)."""
+        reused login answer, see _renew_running). A `transient` list receives
+        True when the request failed with a temporary network error."""
         job = claim["job"]
         session = bool(job.get("work_session_id"))
         gate = gate or (lambda at: self._gate(adapter, job, at))
@@ -1158,9 +1197,18 @@ class Agent:
         answer = []
         def request():
             try:
-                answer.append(self.cloud.renew(self.access_token(), claim["attempt_id"], claim["lease_epoch"]))
-            except Exception as exc:
-                self._note_cloud_error(exc, "renew")
+                # Fetching the token is local work: its failures are never a network outage.
+                try:
+                    token = self.access_token()
+                except Exception as exc:
+                    self._note_cloud_error(exc, "renew")
+                    return
+                try:
+                    answer.append(self.cloud.renew(token, claim["attempt_id"], claim["lease_epoch"]))
+                except Exception as exc:
+                    if transient is not None and self._transient_cloud_error(exc):
+                        transient.append(True)
+                    self._note_cloud_error(exc, "renew")
             finally:
                 done.set()
         # A blocked HTTP/credential call must not hold the writer past expiry.
@@ -1268,7 +1316,8 @@ class Agent:
             self.log(outcome)
         return outcome
 
-    def _execute(self, claim, workspace, adapter, checkpoint, plan_key, log_file, deadline, ws_lock=None):
+    def _execute(self, claim, workspace, adapter, checkpoint, plan_key, log_file, deadline, ws_lock=None,
+                 deliver_after_release=None):
         job = claim["job"]
         job_id = job["id"]
         resuming = checkpoint is not None
@@ -1286,6 +1335,7 @@ class Agent:
         if reason:
             return self._blocked(claim, plan_key, reason, checkpoint)
         cancel_event = threading.Event()
+        cancel_event.git_stopped = False  # set only by a process supervisor after observing an empty group
         # Protocol 2: interrupt / append / approvals for this task run.
         work_session = job.get("work_session_id")
         control = RunControl(
@@ -1306,7 +1356,7 @@ class Agent:
         try:
             return self._execute_tracked(claim, workspace, adapter, checkpoint, plan_key, log_file,
                                          deadline, ws_lock, cancel_event, resuming, session_id,
-                                         execution_job, local_id, control)
+                                         execution_job, local_id, control, deliver_after_release)
         finally:
             control.close()
             pump.stop()
@@ -1402,7 +1452,8 @@ class Agent:
         return access
 
     def _execute_tracked(self, claim, workspace, adapter, checkpoint, plan_key, log_file, deadline,
-                         ws_lock, cancel_event, resuming, session_id, execution_job, local_id, control=None):
+                         ws_lock, cancel_event, resuming, session_id, execution_job, local_id, control=None,
+                         deliver_after_release=None):
         job = claim["job"]
         job_id = job["id"]
         running_announced = False
@@ -1544,7 +1595,7 @@ class Agent:
                     extra = {"branch": branch} if branch else {}
                     def prepare_git():
                         from .pipeline_inputs import prepare_pipeline_inputs
-                        if work_session and resuming:
+                        if (work_session or claim.get("git_resume_attempt_id")) and resuming:
                             worktree.verify_metadata(checkpoint.execution_path, workspace["path"])
                             worktree.verify_branch(checkpoint.execution_path, checkpoint.branch)
                             return checkpoint.execution_path, checkpoint.branch
@@ -1699,6 +1750,10 @@ class Agent:
                     def followup_run(prompt, cwd, session, log, cancel):
                         return adapter.resume(prompt, cwd, session, log, cancel, **turn_kw())
                 prompt = job["prompt"] if work_session else self._run_prompt(job, resuming)
+                if claim.get("git_resume_attempt_id"):
+                    prompt = ("The previous process stopped after losing its lease. Continue this same task in this "
+                              "session. Inspect the existing edits first. Do not repeat completed actions. "
+                              "If an earlier action has an uncertain outcome, stop and ask for review.")
                 observed_start = None
                 adapter_entered = threading.Event()
                 def authority():
@@ -1832,6 +1887,32 @@ class Agent:
                         return self._blocked(claim, plan_key, reason, checkpoint,
                                              seq=2 if running_announced else 1, observed_at=observed_end,
                                              note=abort_note(), result=result)
+                    # Only a first, command-free native editor session whose
+                    # process group was observed gone can offer a continuation.
+                    # A timeout, missing stream evidence or normal exit does not qualify.
+                    if (reason in ("lease_expired", "lease renewal failed") and not self._stop_reason()
+                            and cancel_event.git_stopped and not work_session and not in_folder and not resuming
+                            and job.get("plan_id") and (job.get("kind") or "task") == "task"
+                            and not job.get("desired_action") and not job.get("resume_of_job_id")
+                            and claim["lease_epoch"] == 1 and result and not result.ok and not result.blocked
+                            and result.exit_code < 0 and result.editor_only and isinstance(result.session_id, str)
+                            and SESSION_ID.fullmatch(result.session_id)
+                            and (result.commands or {}).get("commands", {}).get("ran") == 0
+                            and adapter_capabilities(adapter).get("can_resume") is True):
+                        try:
+                            worktree.verify_metadata(execution_path, workspace["path"])
+                            worktree.verify_branch(execution_path, prepared_branch)
+                            head, digest = worktree.snapshot(execution_path)
+                            self.db.save_git_resume(Checkpoint(
+                                plan_id=plan_key, job_id=job_id, attempt_id=claim["attempt_id"],
+                                tool_profile_id=job["tool_profile_id"], provider=job["provider"],
+                                provider_session_id=result.session_id, canonical_workspace=workspace["path"],
+                                execution_path=execution_path, git_head=head, dirty_paths_digest=digest,
+                                output_path=str(Path(log_file).resolve()), last_output_offset=Path(log_file).stat().st_size,
+                                completed_criteria=[], side_effect_summary="", reason="lease_interrupted",
+                                branch=prepared_branch))
+                        except Exception as exc:
+                            self.log("job %s: could not save git resume: %s" % (job_id, exc.__class__.__name__))
                     return self._fenced(job_id, plan_key, reason, abort_note())
                 if checkpoint_error:
                     return self._blocked(claim, plan_key, checkpoint_error, checkpoint, seq=2,
@@ -2061,10 +2142,15 @@ class Agent:
                 self._attach_run_facts(event, result, workspace["path"], left_out, resuming,
                                        changes_partial=bool(work_session and resuming and not job.get("input_head")))
         event["observed_at"] = observed_end
-        self._report(claim, [usage.attach(event, result)])
+        # Persist the result under the execution locks. A completed Git task can
+        # release them before the worker makes a potentially blocking upload.
+        defer_upload = outcome == "awaiting_review" and not in_folder and deliver_after_release is not None
+        self._report(claim, [usage.attach(event, result)], flush=not defer_upload)
         self.db.update_remote_claim(job_id, "reported")
-        # A finished run changed the quota picture: refresh it right away.
-        self.maintain(force=True)
+        if defer_upload:
+            deliver_after_release.append(job_id)
+        else:
+            self.maintain(force=True)
         return "job %s → %s" % (job_id, outcome)
 
     @staticmethod
@@ -2239,7 +2325,18 @@ class Agent:
                         break
                     except TimeoutError:
                         if not reason:
-                            deadline, reason = self._renew(claim, adapter, deadline, gate)
+                            temporary = []
+                            previous = deadline
+                            deadline, reason = self._renew(claim, adapter, deadline, gate, transient=temporary)
+                            left = previous - time.time()
+                            if (reason == "lease renewal failed" and temporary and deadline == previous
+                                    and left > RENEW_HOLD_MARGIN_SECONDS and not self._stop.is_set()
+                                    and not self._stop_reason() and not cancel_event.is_set()
+                                    and job.get("desired_action") != "cancel" and job.get("status") != "cancelled"):
+                                # Same deadline, no extension: the next heartbeat asks again.
+                                self.log("job %s: renewal held (%s); retrying, %.0fs of lease left"
+                                         % (job_id, reason, left))
+                                reason = ""
                             if reason:
                                 cancel_event.set()
             reason = reason or self._cancel_reason(cancel_event) or gate(deadline)

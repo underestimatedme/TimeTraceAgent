@@ -67,3 +67,5 @@ class RunResult:
     # The commands this run made as its tool's stream showed them (timetrace.run_facts): {"commands": {ran, failed},
     # "tests": {ran, failed, last?, tools?}}; None when this kind of run is not watched or its stream was not read whole.
     commands: Optional[Dict[str, Any]] = None
+    # Positive evidence from a native provider stream, not inferred from a lack of completed commands.
+    editor_only: bool = False

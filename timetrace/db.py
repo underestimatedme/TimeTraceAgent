@@ -101,6 +101,12 @@ CREATE TABLE IF NOT EXISTS work_session_input (
     input_id   TEXT NOT NULL,
     PRIMARY KEY (session_id, input_id)
 );
+CREATE TABLE IF NOT EXISTS git_resume (
+    job_id TEXT PRIMARY KEY,
+    attempt_id TEXT NOT NULL,
+    data TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS checkpoint (
     plan_id    TEXT PRIMARY KEY,
     data       TEXT NOT NULL,
@@ -360,6 +366,51 @@ class Database:
         # An import_parse prompt is a whole shared conversation: it is never
         # kept on disk here (it has no workspace either).
         prompt = "" if job.get("kind") in ("import_parse", "planning") else job.get("prompt") or ""
+        with self._transaction():
+            if job.get("kind") == "planning":
+                self._retire_superseded_planning_progress(job["id"], claim["attempt_id"], claim["lease_epoch"],
+                                                          now)
+            self._upsert_remote_claim(claim, job, prompt, state, now)
+
+    # The only keys of the opening progress event a planning attempt queues.
+    _OPENING_PROGRESS_KEYS = frozenset(("seq", "type", "message", "observed_at"))
+
+    def _retire_superseded_planning_progress(self, job_id: str, attempt_id: str, epoch: Any,
+                                             now: Optional[int]) -> None:
+        """A planning job was claimed again (higher epoch, new attempt): stop retrying the old attempt's lone opening
+        progress event.
+
+        Only when the previous claim of this job has a lower epoch and a different attempt, and that attempt's whole
+        outbox is exactly one unsent, unset-aside event: seq 1, type running, message "started", no field besides
+        seq/type/message/observed_at. Anything else (results, approvals, failures, extra fields, several events,
+        an acknowledged event) is left as it is. The event is set aside with abandoned_at, the existing marker: it
+        stays in the database, is never marked sent and is never uploaded again; its retry record is kept."""
+        old = self.conn.execute("SELECT attempt_id,lease_epoch FROM remote_claim WHERE job_id=?",
+                                (job_id,)).fetchone()
+        if (old is None or old["attempt_id"] == attempt_id or not isinstance(epoch, int)
+                or isinstance(epoch, bool) or not isinstance(old["lease_epoch"], int)
+                or epoch <= old["lease_epoch"]):
+            return
+        rows = self.conn.execute("SELECT id,seq,payload,sent_at,abandoned_at FROM remote_outbox"
+                                 " WHERE job_id=? AND attempt_id=?", (job_id, old["attempt_id"])).fetchall()
+        if len(rows) != 1 or rows[0]["sent_at"] is not None or rows[0]["abandoned_at"] is not None:
+            return
+        try:
+            payload = json.loads(rows[0]["payload"])
+        except (TypeError, ValueError):
+            return
+        if (not isinstance(payload, dict) or set(payload) - self._OPENING_PROGRESS_KEYS
+                or payload.get("seq") != 1 or rows[0]["seq"] != 1 or payload.get("type") != "running"
+                or payload.get("message") != "started"):
+            return
+        cursor = self.conn.execute(
+            "UPDATE remote_outbox SET abandoned_at=? WHERE id=? AND lease_epoch=? AND sent_at IS NULL"
+            " AND abandoned_at IS NULL", (now or _now(), rows[0]["id"], old["lease_epoch"]))
+        if cursor.rowcount:
+            self._drop_stale_holds()
+
+    def _upsert_remote_claim(self, claim: Dict[str, Any], job: Dict[str, Any], prompt: str, state: str,
+                             now: Optional[int]) -> None:
         self.conn.execute(
             "INSERT INTO remote_claim (job_id,attempt_id,lease_epoch,workspace_id,tool_id,prompt,state,updated_at)"
             " VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET "
@@ -713,6 +764,31 @@ class Database:
             "INSERT OR IGNORE INTO work_session_input (session_id, input_id) VALUES (?,?)",
             (session_id, input_id),
         ).rowcount == 1
+
+    # Kept apart from ordinary checkpoints: neither a manual retry nor a new
+    # job for the plan may consume this evidence. Only an exact lease exchange.
+    def save_git_resume(self, cp):
+        with self._transaction():
+            self.conn.execute("DELETE FROM git_resume WHERE updated_at < ?", (_now() - 86400,))
+            self.conn.execute("INSERT OR REPLACE INTO git_resume VALUES (?,?,?,?)",
+                              (cp.job_id, cp.attempt_id, json.dumps(cp.to_row()), _now()))
+
+    def git_resume_offers(self):
+        rows = self.conn.execute(
+            "SELECT g.job_id,g.attempt_id FROM git_resume g JOIN remote_claim r"
+            " ON g.job_id=r.job_id AND g.attempt_id=r.attempt_id"
+            " WHERE r.state='fenced' AND r.lease_epoch=1 AND g.updated_at>=?"
+            " ORDER BY g.updated_at DESC,g.job_id LIMIT 8", (_now() - 86400,))
+        return [dict(row) for row in rows]
+
+    def take_git_resume(self, job_id, attempt_id):
+        from timetrace.checkpoints import Checkpoint
+        with self._transaction():
+            row = self.conn.execute("SELECT data FROM git_resume WHERE job_id=? AND attempt_id=? AND updated_at>=?",
+                                    (job_id, attempt_id, _now() - 86400)).fetchone()
+            if row:
+                self.conn.execute("DELETE FROM git_resume WHERE job_id=?", (job_id,))
+                return Checkpoint.from_row(json.loads(row["data"]))
 
     def save_checkpoint(self, checkpoint: Any, now: Optional[int] = None) -> None:
         """Atomically persist one checkpoint per plan (INSERT OR REPLACE is a

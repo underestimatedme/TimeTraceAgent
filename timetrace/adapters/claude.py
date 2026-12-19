@@ -16,7 +16,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from timetrace.adapters.base import WORK_SESSION_RULES, PLANNING_RULES, CHAT_RULES, FOLDER_RULES, IMPORT_RULES, REVIEW_RULES, SAFETY_RULES, ToolAdapter, run_streaming
+from timetrace.adapters.base import REMOTE_GIT_RULES, WORK_SESSION_RULES, PLANNING_RULES, CHAT_RULES, FOLDER_RULES, IMPORT_RULES, REVIEW_RULES, SAFETY_RULES, ToolAdapter, run_streaming
 from timetrace.billing import billing_env_keys, claude_verifier
 from timetrace import run_facts, tiers, usage
 from timetrace.adapters import claude_usage
@@ -175,7 +175,7 @@ def build_stream_cmd(cfg: Dict[str, Any], session_id: Optional[str] = None,
         cmd += ["--setting-sources", str(cfg.get("setting_sources", "user"))]
     if mcp_config:
         cmd += ["--mcp-config", mcp_config]  # (an option comes right after it: see build_cmd)
-    cmd += ["--append-system-prompt", SAFETY_RULES]
+    cmd += ["--append-system-prompt", REMOTE_GIT_RULES]
     cmd += list(cfg.get("extra_args") or [])
     return cmd
 
@@ -533,6 +533,9 @@ class ClaudeAdapter(ToolAdapter):
         res.usage = tokens.total()
         res.commands = commands.total() if commands is not None else None
         res.exit_code = code
+        # A generated id alone is not proof the provider accepted this session.
+        res.editor_only = bool(code < 0 and res.session_id == session_id and commands and commands.editor_only
+                               and res.commands is not None)
         res.session_id = res.session_id or session_id
         if code != 0 and not res.blocked and res.ok:
             res.ok = False

@@ -1,3 +1,3 @@
 """TimeTrace computer-side runner and CLI."""
 
-__version__ = "0.6.23"
+__version__ = "0.6.24"

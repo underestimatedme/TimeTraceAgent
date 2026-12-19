@@ -114,11 +114,13 @@ def run_streaming(
         stderr_thread.start()
         deadline = None if timeout is None else time.monotonic() + timeout
         stopping = isinstance(cancel_event, StopRequest)
+        cancelled_here = False
         while proc.poll() is None:
             if cancel_event is not None and cancel_event.wait(.2):
                 if stopping:
                     _stop_on_request(proc, cancel_event, log, lock)
                 else:
+                    cancelled_here = True
                     _terminate_group(proc)
                 break
             if deadline is not None and time.monotonic() >= deadline:
@@ -136,6 +138,8 @@ def run_streaming(
         stderr_thread.join(timeout=2)
         proc.stdout.close()
         proc.stderr.close()
+        if cancelled_here and proc.returncode in (-signal.SIGTERM, -signal.SIGKILL) and hasattr(cancel_event, "git_stopped"):
+            cancel_event.git_stopped = not stdout_thread.is_alive() and _group_emptied(proc)
         if stopping and cancel_event.tool_signalled and not _group_emptied(proc):
             with lock:
                 log.write("--- stop requested: the tool's process group is NOT confirmed gone ---\n")
