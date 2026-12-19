@@ -1,5 +1,6 @@
 import sys
 import json
+import subprocess
 import tempfile
 import time
 import unittest
@@ -29,6 +30,7 @@ class GitLeaseResumeTest(unittest.TestCase):
         self.offers = []
         self.calls = []
         self.commands = 0
+        self.session = True
         test = self
 
         def claim(token, git_resume=None):
@@ -39,7 +41,7 @@ class GitLeaseResumeTest(unittest.TestCase):
             def start(self, prompt, cwd, session_id, log_file, cancel_event=None):
                 test.calls.append("start")
                 test.file = Path(cwd) / "partial"
-                messages = [{"type": "thread.started", "thread_id": "native-one"}]
+                messages = [{"type": "thread.started", "thread_id": "native-one"}] if test.session else []
                 if test.commands:
                     messages.append({"type": "item.started", "item": {"type": "command_execution"}})
                 script = ("import time;print(%r,flush=True);open('partial','x').write('first');time.sleep(20)"
@@ -100,6 +102,26 @@ class GitLeaseResumeTest(unittest.TestCase):
     def test_no_offer_echo(self):
         self.interrupt()
         del self.claim["git_resume_attempt_id"]
+        self.agent.run_once()
+        self.assertEqual(self.calls, ["start"])
+
+    def test_branch_switched_blocks_resume(self):
+        # HEAD commit and file contents are unchanged, so only the branch check can catch this.
+        self.interrupt()
+        subprocess.run(["git", "-C", str(self.file.parent), "checkout", "-q", "-b", "elsewhere"], check=True)
+        self.agent.run_once()
+        self.assertEqual(self.calls, ["start"])
+
+    def test_missing_session_offers_nothing(self):
+        self.session = False
+        self.interrupt()
+        self.assertEqual(self.db.git_resume_offers(), [])
+        self.agent.run_once()
+        self.assertEqual(self.calls, ["start"])
+
+    def test_changed_prompt_blocks_resume(self):
+        self.interrupt()
+        self.claim["job"]["prompt"] = self.claim["job"]["prompt"] + " and also delete things"
         self.agent.run_once()
         self.assertEqual(self.calls, ["start"])
 
