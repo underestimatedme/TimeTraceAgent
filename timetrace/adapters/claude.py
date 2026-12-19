@@ -514,7 +514,7 @@ class ClaudeAdapter(ToolAdapter):
                                  timeout=float(self.cfg.get("timeout_seconds", 3600)),
                                  cancel_event=cancel_event, drop_env=billing_env_keys(CLAUDE), env=env,
                                  on_message=usage.watchers(tokens.add, commands.add), on_unreadable=commands.feed)
-        return self._result(code, lines, session_id, tokens, commands)
+        return self._result(code, lines, session_id, tokens, commands, cancel_event)
 
     def _run(self, cmd: List[str], cwd: str, log_file: str, session_id: str, cancel_event=None,
              env: Optional[Dict[str, str]] = None) -> RunResult:
@@ -522,11 +522,11 @@ class ClaudeAdapter(ToolAdapter):
         code, lines = run_streaming(cmd, cwd, log_file, timeout=float(self.cfg.get("timeout_seconds", 3600)),
                                     cancel_event=cancel_event, drop_env=billing_env_keys(CLAUDE), env=env,
                                     on_line=usage.watchers(tokens.feed, commands.feed))
-        return self._result(code, lines, session_id, tokens, commands)
+        return self._result(code, lines, session_id, tokens, commands, cancel_event)
 
     @staticmethod
     def _result(code: int, lines: List[str], session_id: str, tokens: usage.ClaudeTokens,
-                commands: Optional[run_facts.Commands] = None) -> RunResult:
+                commands: Optional[run_facts.Commands] = None, cancel_event=None) -> RunResult:
         """`lines` are only the last ones the run printed; what it used and the commands it made come from `tokens`
         and `commands`, which saw them all."""
         res = parse_stream(lines)
@@ -534,7 +534,10 @@ class ClaudeAdapter(ToolAdapter):
         res.commands = commands.total() if commands is not None else None
         res.exit_code = code
         # A generated id alone is not proof the provider accepted this session.
-        res.editor_only = bool(code < 0 and res.session_id == session_id and commands and commands.editor_only
+        # Claude Code can exit 143 (128 + SIGTERM) instead of dying by the signal; that counts only when the
+        # supervisor itself sent the SIGTERM and confirmed the group gone (git_term_143), never on its own.
+        signalled = code < 0 or (code == 143 and getattr(cancel_event, "git_term_143", False) is True)
+        res.editor_only = bool(signalled and res.session_id == session_id and commands and commands.editor_only
                                and res.commands is not None)
         res.session_id = res.session_id or session_id
         if code != 0 and not res.blocked and res.ok:

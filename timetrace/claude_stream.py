@@ -375,6 +375,7 @@ class StreamSession:
                     pass
             started = time.monotonic()
             cancelled_here = False
+            sigterm_sent = False
             try:
                 while proc.poll() is None:
                     if self._ended.is_set():
@@ -382,7 +383,7 @@ class StreamSession:
                         break
                     if self.cancel_event is not None and self.cancel_event.wait(.1):
                         cancelled_here = True
-                        self._terminate(proc)
+                        sigterm_sent = self._terminate(proc)
                         break
                     if self.cancel_event is None:
                         time.sleep(.1)
@@ -413,6 +414,10 @@ class StreamSession:
                 if (cancelled_here and proc.returncode in (-signal.SIGTERM, -signal.SIGKILL)
                         and hasattr(self.cancel_event, "git_stopped")):
                     self.cancel_event.git_stopped = not out.is_alive() and _group_emptied(proc)
+                # 143 (128 + SIGTERM) counts only when this supervisor sent the SIGTERM; see process.run_streaming.
+                if (cancelled_here and sigterm_sent and proc.returncode == 128 + signal.SIGTERM
+                        and hasattr(self.cancel_event, "git_term_143")):
+                    self.cancel_event.git_term_143 = not out.is_alive() and _group_emptied(proc)
                 proc.stdout.close()
                 proc.stderr.close()
                 log.write("--- exit %s ---\n" % proc.returncode)
@@ -421,19 +426,21 @@ class StreamSession:
         return int(proc.returncode), list(self.lines)
 
     @staticmethod
-    def _terminate(proc: subprocess.Popen) -> None:
+    def _terminate(proc: subprocess.Popen) -> bool:
+        """True when this call delivered the SIGTERM."""
         try:
             os.killpg(proc.pid, signal.SIGTERM)
         except ProcessLookupError:
             # poll() and killpg() can race a normal exit. Reap the child so the
             # caller can report its actual status, even when the group is gone.
             proc.wait(timeout=2)
-            return
+            return False
         try:
             proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
             _kill_group(proc)
             proc.wait()
+        return True
 
 
 def run_stream(cmd: Sequence[str], cwd: str, log_file: str, prompt: str, host: Any = None,

@@ -1336,6 +1336,7 @@ class Agent:
             return self._blocked(claim, plan_key, reason, checkpoint)
         cancel_event = threading.Event()
         cancel_event.git_stopped = False  # set only by a process supervisor after observing an empty group
+        cancel_event.git_term_143 = False  # set only when that supervisor itself sent SIGTERM and saw exit 143
         # Protocol 2: interrupt / append / approvals for this task run.
         work_session = job.get("work_session_id")
         control = RunControl(
@@ -1891,11 +1892,16 @@ class Agent:
                     # process group was observed gone can offer a continuation.
                     # A timeout, missing stream evidence or normal exit does not qualify.
                     if (reason in ("lease_expired", "lease renewal failed") and not self._stop_reason()
-                            and cancel_event.git_stopped and not work_session and not in_folder and not resuming
+                            and not work_session and not in_folder and not resuming
                             and job.get("plan_id") and (job.get("kind") or "task") == "task"
                             and not job.get("desired_action") and not job.get("resume_of_job_id")
                             and claim["lease_epoch"] == 1 and result and not result.ok and not result.blocked
-                            and result.exit_code < 0 and result.editor_only and isinstance(result.session_id, str)
+                            # A signal death needs git_stopped; Claude's own-SIGTERM exit 143 is confirmed by
+                            # the supervisor separately (git_term_143) and is the only other accepted form.
+                            and ((result.exit_code < 0 and cancel_event.git_stopped is True)
+                                 or (result.exit_code == 143 and job["provider"] == "claude"
+                                     and cancel_event.git_term_143 is True))
+                            and result.editor_only and isinstance(result.session_id, str)
                             and SESSION_ID.fullmatch(result.session_id)
                             and (result.commands or {}).get("commands", {}).get("ran") == 0
                             and adapter_capabilities(adapter).get("can_resume") is True):

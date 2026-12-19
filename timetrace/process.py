@@ -115,13 +115,14 @@ def run_streaming(
         deadline = None if timeout is None else time.monotonic() + timeout
         stopping = isinstance(cancel_event, StopRequest)
         cancelled_here = False
+        sigterm_sent = False
         while proc.poll() is None:
             if cancel_event is not None and cancel_event.wait(.2):
                 if stopping:
                     _stop_on_request(proc, cancel_event, log, lock)
                 else:
                     cancelled_here = True
-                    _terminate_group(proc)
+                    sigterm_sent = _terminate_group(proc)
                 break
             if deadline is not None and time.monotonic() >= deadline:
                 _terminate_group(proc)
@@ -140,6 +141,11 @@ def run_streaming(
         proc.stderr.close()
         if cancelled_here and proc.returncode in (-signal.SIGTERM, -signal.SIGKILL) and hasattr(cancel_event, "git_stopped"):
             cancel_event.git_stopped = not stdout_thread.is_alive() and _group_emptied(proc)
+        # A shell-style 143 (128 + SIGTERM) counts as our own SIGTERM only when this supervisor sent the signal
+        # and the same group/output confirmation holds; an exit of 143 on its own proves nothing.
+        if (cancelled_here and sigterm_sent and proc.returncode == 128 + signal.SIGTERM
+                and hasattr(cancel_event, "git_term_143")):
+            cancel_event.git_term_143 = not stdout_thread.is_alive() and _group_emptied(proc)
         if stopping and cancel_event.tool_signalled and not _group_emptied(proc):
             with lock:
                 log.write("--- stop requested: the tool's process group is NOT confirmed gone ---\n")
@@ -166,23 +172,24 @@ def _stop_on_request(proc: subprocess.Popen, stop: StopRequest, log: IO[str], lo
         raise
 
 
-def _terminate_group(proc: subprocess.Popen, confirm: Optional[float] = None) -> None:
+def _terminate_group(proc: subprocess.Popen, confirm: Optional[float] = None) -> bool:
     """SIGTERM the tool's group, SIGKILL it after STOP_GRACE_SECONDS. With `confirm` the wait for the exit that
     follows the SIGKILL is bounded to that many seconds and ToolExitUnconfirmed is raised if the tool is still not
     gone; without it (the cloud agent, a timeout) it waits for as long as it always did."""
-    _signal_group(proc, signal.SIGTERM)
+    sent = _signal_group(proc, signal.SIGTERM)
     try:
         proc.wait(timeout=STOP_GRACE_SECONDS)
     except subprocess.TimeoutExpired:
         _signal_group(proc, signal.SIGKILL)
         if confirm is None:
             proc.wait()
-            return
+            return sent
         try:
             proc.wait(timeout=confirm)
         except subprocess.TimeoutExpired:
             raise ToolExitUnconfirmed("the tool (process group %d) did not exit within %gs of SIGKILL"
                                       % (proc.pid, confirm)) from None
+    return sent
 
 
 def _signal_group(proc: subprocess.Popen, signum: int) -> bool:
