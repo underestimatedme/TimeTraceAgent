@@ -533,6 +533,9 @@ class ClaudeAdapter(ToolAdapter):
         res.usage = tokens.total()
         res.commands = commands.total() if commands is not None else None
         res.exit_code = code
+        # A generated id alone is not proof the provider accepted this session.
+        res.editor_only = bool(code < 0 and res.session_id == session_id and commands and commands.editor_only
+                               and res.commands is not None)
         res.session_id = res.session_id or session_id
         if code != 0 and not res.blocked and res.ok:
             res.ok = False

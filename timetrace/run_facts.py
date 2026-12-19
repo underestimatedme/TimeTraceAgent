@@ -555,6 +555,7 @@ class Commands:
 
     def __init__(self, tool: str):
         self.tool = tool  # claude | codex_exec | codex_app_server
+        self.editor_only = True
         self.ran = 0
         self.failed = 0
         self.tests_ran = 0
@@ -588,8 +589,17 @@ class Commands:
             if not isinstance(msg, dict):
                 return
             if self.tool == "claude":
+                if msg.get("type") in ("result", "control_request"):
+                    self.editor_only = False
                 self._claude(msg)
             elif self.tool == "codex_exec":
+                kind = msg.get("type", "")
+                if kind in ("turn.completed", "turn.failed", "error"):
+                    self.editor_only = False
+                # Starts count even when the process died before a command reported its exit.
+                if kind.startswith("item.") and (msg.get("item") or {}).get("type") not in (
+                        "file_change", "agent_message", "reasoning", "todo_list"):
+                    self.editor_only = False
                 if msg.get("type") == "item.completed":
                     self._codex_item(msg.get("item"), "command_execution", "exit_code")
         except Exception:
@@ -610,6 +620,8 @@ class Commands:
         for block in content:
             if not isinstance(block, dict):
                 continue
+            if block.get("type") == "tool_use" and block.get("name") not in ("Read", "Write", "Edit", "Grep", "Glob"):
+                self.editor_only = False  # includes background commands, subagents and MCP
             if msg.get("type") == "assistant" and block.get("type") == "tool_use" and block.get("name") == "Bash":
                 tool_input = block.get("input") if isinstance(block.get("input"), dict) else {}
                 if tool_input.get("run_in_background"):

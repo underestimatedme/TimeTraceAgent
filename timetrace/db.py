@@ -101,6 +101,12 @@ CREATE TABLE IF NOT EXISTS work_session_input (
     input_id   TEXT NOT NULL,
     PRIMARY KEY (session_id, input_id)
 );
+CREATE TABLE IF NOT EXISTS git_resume (
+    job_id TEXT PRIMARY KEY,
+    attempt_id TEXT NOT NULL,
+    data TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS checkpoint (
     plan_id    TEXT PRIMARY KEY,
     data       TEXT NOT NULL,
@@ -758,6 +764,31 @@ class Database:
             "INSERT OR IGNORE INTO work_session_input (session_id, input_id) VALUES (?,?)",
             (session_id, input_id),
         ).rowcount == 1
+
+    # Kept apart from ordinary checkpoints: neither a manual retry nor a new
+    # job for the plan may consume this evidence. Only an exact lease exchange.
+    def save_git_resume(self, cp):
+        with self._transaction():
+            self.conn.execute("DELETE FROM git_resume WHERE updated_at < ?", (_now() - 86400,))
+            self.conn.execute("INSERT OR REPLACE INTO git_resume VALUES (?,?,?,?)",
+                              (cp.job_id, cp.attempt_id, json.dumps(cp.to_row()), _now()))
+
+    def git_resume_offers(self):
+        rows = self.conn.execute(
+            "SELECT g.job_id,g.attempt_id FROM git_resume g JOIN remote_claim r"
+            " ON g.job_id=r.job_id AND g.attempt_id=r.attempt_id"
+            " WHERE r.state='fenced' AND r.lease_epoch=1 AND g.updated_at>=?"
+            " ORDER BY g.updated_at DESC,g.job_id LIMIT 8", (_now() - 86400,))
+        return [dict(row) for row in rows]
+
+    def take_git_resume(self, job_id, attempt_id):
+        from timetrace.checkpoints import Checkpoint
+        with self._transaction():
+            row = self.conn.execute("SELECT data FROM git_resume WHERE job_id=? AND attempt_id=? AND updated_at>=?",
+                                    (job_id, attempt_id, _now() - 86400)).fetchone()
+            if row:
+                self.conn.execute("DELETE FROM git_resume WHERE job_id=?", (job_id,))
+                return Checkpoint.from_row(json.loads(row["data"]))
 
     def save_checkpoint(self, checkpoint: Any, now: Optional[int] = None) -> None:
         """Atomically persist one checkpoint per plan (INSERT OR REPLACE is a

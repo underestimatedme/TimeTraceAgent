@@ -850,7 +850,8 @@ class Agent:
             if self.disk_blocked():
                 return "disk_full"
             token = self.access_token()
-            claim = self.cloud.claim(token)
+            offers = self.db.git_resume_offers()
+            claim = self.cloud.claim(token, git_resume=offers) if offers else self.cloud.claim(token)
         except CloudError as exc:
             if exc.status == 401:
                 self._on_revoked()
@@ -1053,6 +1054,23 @@ class Agent:
             except (TypeError, ValueError, KeyError):
                 return self._blocked(claim, plan_key, "checkpoint unreadable; manual recovery required", event_type="failed")
             latest = self.db.get_remote_claim(job_id)
+            if "git_resume_attempt_id" in claim:
+                prior = claim["git_resume_attempt_id"]
+                valid = (not checkpoint and not work_session and kind == "task" and job.get("plan_id")
+                         and existing and existing["state"] == "fenced" and existing["lease_epoch"] == 1
+                         and prior == existing["attempt_id"] and claim["lease_epoch"] == 2
+                         and claim["attempt_id"] != prior and existing["prompt"] == job["prompt"]
+                         and existing["workspace_id"] == job["workspace_id"]
+                         and existing["tool_id"] == job["tool_profile_id"] and not job.get("recovery_confirmed")
+                         and not job.get("resume_of_job_id") and latest["attempt_id"] == claim["attempt_id"])
+                try:
+                    saved = self.db.take_git_resume(job_id, prior) if valid else None
+                except (TypeError, ValueError, KeyError):
+                    saved = None
+                if (not saved or saved.job_id != job_id or saved.attempt_id != prior
+                        or saved.reason != "lease_interrupted" or saved.plan_id != plan_key):
+                    return self._blocked(claim, plan_key, "checkpoint lease identity mismatch", event_type="failed")
+                checkpoint = saved
             if checkpoint:
                 if checkpoint.plan_id != plan_key:
                     reason = "checkpoint plan identity differs from stored key"
@@ -1317,6 +1335,7 @@ class Agent:
         if reason:
             return self._blocked(claim, plan_key, reason, checkpoint)
         cancel_event = threading.Event()
+        cancel_event.git_stopped = False  # set only by a process supervisor after observing an empty group
         # Protocol 2: interrupt / append / approvals for this task run.
         work_session = job.get("work_session_id")
         control = RunControl(
@@ -1576,7 +1595,7 @@ class Agent:
                     extra = {"branch": branch} if branch else {}
                     def prepare_git():
                         from .pipeline_inputs import prepare_pipeline_inputs
-                        if work_session and resuming:
+                        if (work_session or claim.get("git_resume_attempt_id")) and resuming:
                             worktree.verify_metadata(checkpoint.execution_path, workspace["path"])
                             worktree.verify_branch(checkpoint.execution_path, checkpoint.branch)
                             return checkpoint.execution_path, checkpoint.branch
@@ -1731,6 +1750,10 @@ class Agent:
                     def followup_run(prompt, cwd, session, log, cancel):
                         return adapter.resume(prompt, cwd, session, log, cancel, **turn_kw())
                 prompt = job["prompt"] if work_session else self._run_prompt(job, resuming)
+                if claim.get("git_resume_attempt_id"):
+                    prompt = ("The previous process stopped after losing its lease. Continue this same task in this "
+                              "session. Inspect the existing edits first. Do not repeat completed actions. "
+                              "If an earlier action has an uncertain outcome, stop and ask for review.")
                 observed_start = None
                 adapter_entered = threading.Event()
                 def authority():
@@ -1864,6 +1887,32 @@ class Agent:
                         return self._blocked(claim, plan_key, reason, checkpoint,
                                              seq=2 if running_announced else 1, observed_at=observed_end,
                                              note=abort_note(), result=result)
+                    # Only a first, command-free native editor session whose
+                    # process group was observed gone can offer a continuation.
+                    # A timeout, missing stream evidence or normal exit does not qualify.
+                    if (reason in ("lease_expired", "lease renewal failed") and not self._stop_reason()
+                            and cancel_event.git_stopped and not work_session and not in_folder and not resuming
+                            and job.get("plan_id") and (job.get("kind") or "task") == "task"
+                            and not job.get("desired_action") and not job.get("resume_of_job_id")
+                            and claim["lease_epoch"] == 1 and result and not result.ok and not result.blocked
+                            and result.exit_code < 0 and result.editor_only and isinstance(result.session_id, str)
+                            and SESSION_ID.fullmatch(result.session_id)
+                            and (result.commands or {}).get("commands", {}).get("ran") == 0
+                            and adapter_capabilities(adapter).get("can_resume") is True):
+                        try:
+                            worktree.verify_metadata(execution_path, workspace["path"])
+                            worktree.verify_branch(execution_path, prepared_branch)
+                            head, digest = worktree.snapshot(execution_path)
+                            self.db.save_git_resume(Checkpoint(
+                                plan_id=plan_key, job_id=job_id, attempt_id=claim["attempt_id"],
+                                tool_profile_id=job["tool_profile_id"], provider=job["provider"],
+                                provider_session_id=result.session_id, canonical_workspace=workspace["path"],
+                                execution_path=execution_path, git_head=head, dirty_paths_digest=digest,
+                                output_path=str(Path(log_file).resolve()), last_output_offset=Path(log_file).stat().st_size,
+                                completed_criteria=[], side_effect_summary="", reason="lease_interrupted",
+                                branch=prepared_branch))
+                        except Exception as exc:
+                            self.log("job %s: could not save git resume: %s" % (job_id, exc.__class__.__name__))
                     return self._fenced(job_id, plan_key, reason, abort_note())
                 if checkpoint_error:
                     return self._blocked(claim, plan_key, checkpoint_error, checkpoint, seq=2,
