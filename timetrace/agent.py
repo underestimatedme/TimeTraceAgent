@@ -1992,10 +1992,12 @@ class Agent:
             self.maintain(force=True)
             return "job %s → replied" % job_id
         left_out = []
+        checked_output = None
         if result.ok and not in_folder and (job.get("stage_iteration") or work_session or required):
             try:
                 from .pipeline_inputs import committed_pipeline_output
                 workflow_output, left_out = committed_pipeline_output(workspace["path"], execution_path)
+                checked_output = workflow_output
                 if work_session and left_out:
                     raise ValueError("任务副本还有未提交的文件，请在副本中提交后重试；文件已保留")
                 if required:
@@ -2027,12 +2029,51 @@ class Agent:
                 if left_out:
                     shown = "、".join(left_out[:5]) + ("等 %d 个" % len(left_out) if len(left_out) > 5 else "")
                     event["message"] += "; 副本里未提交的新文件未纳入产出：" + redact(shown)[:300]
-            head = (lambda: None) if in_folder else (lambda: worktree.head(execution_path, workspace["path"]))
+            known_output = checked_output if not in_folder else None
+            head_cache = []
+
+            def delivered_head():
+                # A workflow or work session already determined its output commit: use exactly that sha, never
+                # re-read a HEAD that may have moved. A folder workspace keeps head None. Otherwise read HEAD
+                # once, and only when a doc needs it.
+                if in_folder:
+                    return None
+                if known_output:
+                    return known_output
+                if not head_cache:
+                    try:
+                        head_cache.append(worktree.head(execution_path, workspace["path"]))
+                    except Exception:
+                        head_cache.append(None)
+                return head_cache[0]
             try:
-                structured = results.collect(execution_path, head=head)
+                structured = results.collect(execution_path, head=delivered_head)
             except Exception:
                 # Never lose the completion over a malformed result file.
                 structured = {"valid": False, "artifacts": [], "result": None}
+            if structured is not None and structured.get("valid") and not in_folder and not read_only:
+                # Every declared local doc file (even a missing one) must be exactly what the delivered commit
+                # holds. The runner's own review files are added only after this point.
+                docs = structured.get("doc_files") or []
+                try:
+                    delivered = delivered_head() if docs else None
+                    if docs and not delivered:
+                        raise ValueError("no delivery commit")
+                    pending = worktree.uncommitted_docs(execution_path, workspace["path"], docs, delivered) if docs else []
+                    problem = None
+                except Exception:
+                    pending, problem = [], "无法核验交付文件是否已提交，未作为成果交付；文件已保留在任务副本。"
+                if pending or problem:
+                    if pending:
+                        problem = ("有 %d 个声明的文档未提交到任务分支，未作为成果交付。文件已保留在任务副本，"
+                                   "请重试，并要求在副本中 git add / git commit（不要 push）后再结束。" % len(pending))
+                    failure = {"seq": 2, "type": "failed", "message": problem,
+                               "output_tail": tail_text(log_file), "observed_at": observed_end}
+                    if work_session and result.session_id:
+                        failure["provider_session_id"] = result.session_id
+                    self._report(claim, [usage.attach(failure, result)])
+                    self.db.update_remote_claim(job_id, "reported")
+                    return "job %s → failed" % job_id
             if structured is not None:
                 event["artifacts"] = structured["artifacts"]
                 if structured["result"] is not None:

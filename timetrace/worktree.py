@@ -286,6 +286,47 @@ def head(path: str, repo: str) -> str:
     return _git(*SAFE_GIT, "-C", path, "rev-parse", "HEAD")
 
 
+def uncommitted_docs(path: str, repo: str, refs: List[str], sha: Optional[str] = None) -> List[str]:
+    """The `refs` (files named by a declared `doc` artifact) whose bytes are not
+    exactly what commit `sha` (default: HEAD now) holds as a regular file: missing,
+    untracked, ignored, modified, or reached through a symlink. Read-only; the path
+    is taken literally (no symlink following, no pathspec magic) and the working
+    file is hashed raw, so no user-defined filter runs. Raises when git itself
+    cannot answer (the caller reports a fixed message)."""
+    verify_metadata(path, repo)
+    root = Path(path).resolve()
+    if sha is None:
+        sha = _git(*SAFE_GIT, "-C", path, "rev-parse", "HEAD")
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
+        raise ValueError("bad delivery commit")
+    git = SAFE_GIT + ("--literal-pathspecs", "-C", str(root))
+    bad = []
+    for ref in refs:
+        parts = Path(ref).parts if "\x00" not in ref and not ref.startswith("/") else ()
+        if not parts or any(p in ("..", ".", ".git") for p in parts):
+            bad.append(ref)
+            continue
+        cur = root
+        for part in parts:
+            cur = cur / part
+            if cur.is_symlink():
+                break
+        else:
+            if cur.is_file():
+                rel = "/".join(parts)
+                try:
+                    entry = _git(*git, "ls-tree", "-z", sha, "--", rel)
+                    meta, _, name = entry.rstrip("\0").partition("\t")
+                    mode, kind, oid = (meta.split() + ["", "", ""])[:3]
+                    if mode in ("100644", "100755") and kind == "blob" and name == rel \
+                            and oid == _git(*git, "hash-object", "--no-filters", "--", rel):
+                        continue
+                except subprocess.CalledProcessError:
+                    pass
+        bad.append(ref)
+    return bad
+
+
 def _branch_exists(repo: str, branch: str) -> bool:
     try:
         _git(*SAFE_GIT, "-C", repo, "rev-parse", "--verify", "--quiet", "refs/heads/" + branch)

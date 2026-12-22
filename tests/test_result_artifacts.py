@@ -511,3 +511,126 @@ class AgentFileUploadTest(unittest.TestCase):
         self.assertEqual(event["type"], "completed")
         self.assertEqual(event["artifacts"], [])
         self.assertIn("1 个文件未能上传", event["message"])
+
+
+class DocDeliveryAdapter(WritingAdapter):
+    """Runs `script(cwd)` in the task copy, then declares `artifacts` in result.json."""
+    def __init__(self, script, artifacts):
+        super().__init__(None)
+        self.script, self.artifacts = script, artifacts
+
+    def start(self, prompt, cwd, session_id, log_file, cancel_event=None):
+        self.script(Path(cwd))
+        (Path(cwd) / ".timetrace" / "out" / "result.json").write_text(json.dumps({"artifacts": self.artifacts}))
+        return RunResult(exit_code=0, ok=True, output="done", session_id=session_id)
+
+
+def commit(cwd, name, text="x\n"):
+    path = Path(cwd) / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    git("add", "--", name, cwd=cwd)
+    git("commit", "-qm", "add " + name, cwd=cwd)
+
+
+class DocDeliveryTest(unittest.TestCase):
+    workflow = False
+
+    def run_job(self, script, artifacts):
+        workflow = self.workflow
+        with tempfile.TemporaryDirectory() as d:
+            db = Database(Path(d) / "timetrace.db")
+            repo = Path(d) / "repo"; init_repo(repo)
+            base = git("rev-parse", "HEAD", cwd=repo)
+            db.upsert_workspace("ws1", "repo", str(repo.resolve()), "main")
+
+            class Cloud(TaskCloud):
+                def claim(inner, token):
+                    claim = super().claim(token)
+                    if workflow:
+                        claim["job"].update(stage_iteration=1, input_commit=base, input_commits=[base])
+                    return claim
+            cloud = Cloud()
+            agent = Agent(db, cloud, {"codex": DocDeliveryAdapter(script, artifacts)}, Path(d), lambda: "token")
+            outcome = agent.run_once()
+            wt = next((Path(d) / "worktrees").iterdir())
+            kept = sorted(p.name for p in (wt / "docs").glob("*")) if (wt / "docs").is_dir() else []
+            return outcome, cloud.events, git("rev-parse", "HEAD", cwd=wt), kept, d
+
+    def assert_refused(self, script, artifacts, kept):
+        outcome, events, _, files, tmp = self.run_job(script, artifacts)
+        self.assertEqual(outcome, "job j1 → failed")
+        # The runner may report "running" first; what matters is that no "completed" follows.
+        self.assertEqual(events[-1]["type"], "failed")
+        self.assertNotIn("completed", [e["type"] for e in events])
+        self.assertNotIn("artifacts", events[-1])
+        self.assertNotIn(tmp, events[-1]["message"])
+        self.assertNotIn("docs/", events[-1]["message"])
+        self.assertEqual(files, kept, "files stay in the task copy")
+
+    def test_declared_but_missing_doc_is_a_failure(self):
+        self.assert_refused(lambda wt: None, [{"kind": "doc", "ref": "docs/gone.md"}], [])
+
+    def test_uncommitted_doc_is_a_failure_and_the_file_is_kept(self):
+        def script(wt):
+            (wt / "docs").mkdir()
+            (wt / "docs" / "new.md").write_text("draft\n")
+        self.assert_refused(script, [{"kind": "doc", "ref": "docs/new.md"}], ["new.md"])
+
+    def test_modified_after_commit_is_a_failure(self):
+        def script(wt):
+            commit(wt, "docs/a.md", "v1\n")
+            (wt / "docs" / "a.md").write_text("v2\n")
+        self.assert_refused(script, [{"kind": "doc", "ref": "docs/a.md"}], ["a.md"])
+
+    def test_symlink_to_a_committed_file_is_a_failure(self):
+        def script(wt):
+            commit(wt, "docs/real.md", "r\n")
+            os.symlink("real.md", wt / "docs" / "link.md")
+            git("add", "--", "docs/link.md", cwd=wt)
+            git("commit", "-qm", "link", cwd=wt)
+        self.assert_refused(script, [{"kind": "doc", "ref": "docs/link.md"}], ["link.md", "real.md"])
+
+    def test_committed_doc_is_delivered_with_the_delivered_sha(self):
+        def script(wt):
+            commit(wt, "docs/a.md", "# a\n")
+            commit(wt, "src.txt")
+        outcome, events, head, _, _ = self.run_job(script, [{"kind": "doc", "ref": "docs/a.md"}])
+        self.assertEqual(outcome, "job j1 → awaiting_review")
+        self.assertEqual(events[-1]["type"], "completed")
+        doc = next(a for a in events[-1]["artifacts"] if a["ref"] == "docs/a.md")
+        self.assertEqual((doc["content"], doc["commit_sha"]), ("# a\n", head))
+        self.assertNotIn("output_commit", events[-1], "a plain task is not a workflow step")
+
+    def test_inline_doc_without_a_file_stays_allowed(self):
+        outcome, events, _, _, _ = self.run_job(
+            lambda wt: None, [{"kind": "doc", "ref": "summary", "content": "inline"}])
+        self.assertEqual(outcome, "job j1 → awaiting_review")
+        self.assertEqual(events[-1]["type"], "completed")
+
+    def test_failure_message_gives_a_count_not_paths(self):
+        def script(wt):
+            (wt / "docs").mkdir()
+            (wt / "docs" / "secret-name.md").write_text("draft\n")
+        _, events, _, _, _ = self.run_job(script, [{"kind": "doc", "ref": "docs/secret-name.md"}])
+        self.assertNotIn("secret-name", events[-1]["message"])
+        self.assertIn("1 个", events[-1]["message"])
+        self.assertIn("重试", events[-1]["message"])
+
+
+class WorkflowDocDeliveryTest(DocDeliveryTest):
+    """The same cases as a real workflow step (stage_iteration=1)."""
+    workflow = True
+
+    def test_committed_doc_is_delivered_with_the_delivered_sha(self):
+        def script(wt):
+            commit(wt, "docs/a.md", "# a\n")
+            commit(wt, "src.txt")
+        outcome, events, head, _, _ = self.run_job(script, [{"kind": "doc", "ref": "docs/a.md"}])
+        self.assertEqual(outcome, "job j1 → awaiting_review")
+        done = events[-1]
+        self.assertEqual(done["type"], "completed")
+        doc = next(a for a in done["artifacts"] if a["ref"] == "docs/a.md")
+        self.assertEqual(doc["commit_sha"], head)
+        self.assertEqual(done["output_commit"], doc["commit_sha"])
+        self.assertEqual(done["output_commit"], head)
