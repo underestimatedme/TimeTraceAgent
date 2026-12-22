@@ -273,14 +273,20 @@ def read_file_artifact(root: str, ref: str) -> Optional[bytes]:
     return data or None
 
 
-def _attach_docs(root: Path, artifacts: List[Dict[str, Any]], head: Callable[[], Optional[str]]) -> None:
+def _attach_docs(root: Path, artifacts: List[Dict[str, Any]], head: Callable[[], Optional[str]]) -> List[str]:
+    """Fills in each declared doc from its file. Returns the refs that are local files: ones that exist, and
+    ones declared without inline content (a missing file); a doc with inline content and no file stays as is."""
     sha = None
+    files = []
     for art in artifacts:
         if art["kind"] != "doc":
             continue
         target = _doc_file(root, art["ref"])
         if target is None:
+            if "content" not in art:
+                files.append(art["ref"])
             continue
+        files.append(art["ref"])
         try:
             fd = os.open(str(target), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             try:
@@ -301,6 +307,7 @@ def _attach_docs(root: Path, artifacts: List[Dict[str, Any]], head: Callable[[],
             art["commit_sha"] = sha
         else:
             art.pop("commit_sha", None)
+    return files
 
 
 def _json_bytes(value: Any) -> int:
@@ -398,7 +405,7 @@ def collect(root: str, head: Callable[[], Optional[str]] = lambda: None) -> Opti
                 report = _report(parsed["report"])
             except Invalid:
                 dropped_report = True
-        _attach_docs(base, artifacts, head)
+        doc_files = _attach_docs(base, artifacts, head)
         artifacts = redact_all(artifacts)
         _fit(artifacts)
         result = {}
@@ -410,7 +417,7 @@ def collect(root: str, head: Callable[[], Optional[str]] = lambda: None) -> Opti
             result["report"] = redact_all(report)
         result = result or None
         return {"valid": True, "artifacts": artifacts, "result": result, "dropped_artifacts": dropped,
-                "dropped_draft": dropped_draft, "dropped_report": dropped_report}
+                "dropped_draft": dropped_draft, "dropped_report": dropped_report, "doc_files": doc_files}
     except (Invalid, RecursionError):
         return {"valid": False, "artifacts": [], "result": None}
 

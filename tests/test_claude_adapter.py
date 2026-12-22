@@ -163,6 +163,16 @@ class StreamCmdTest(unittest.TestCase):
                 with self.subTest(command=command):
                     self.assertEqual(approvals.evaluate("Bash", {"command": command}, root).action, approvals.ASK)
 
+    def test_commit_verification_guidance_names_simple_commands_and_not_ls_tree(self):
+        from timetrace import approvals
+        self.assertIn("git log -1 --name-only", REMOTE_GIT_RULES)
+        self.assertIn("git status --short", REMOTE_GIT_RULES)
+        self.assertIn("Do not use `git ls-tree`", REMOTE_GIT_RULES)
+        self.assertNotIn("ls-tree -r", REMOTE_GIT_RULES)
+        for command in ("git log -1 --name-only", "git status --short"):
+            with self.subTest(command=command):
+                self.assertEqual(approvals.evaluate("Bash", {"command": command}, "/tmp").action, approvals.ALLOW)
+
     def test_other_runs_keep_their_own_rules(self):
         cfg = dict(self.cfg)
         self.assertEqual(claude.build_cmd(cfg, "x", session_id="a")[-3:-1], ["--append-system-prompt", SAFETY_RULES])

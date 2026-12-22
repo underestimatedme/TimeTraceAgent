@@ -29,6 +29,21 @@ class WorktreeTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_uncommitted_docs_flags_untracked_modified_missing_but_not_committed(self):
+        path, _ = worktree.ensure(str(self.repo), 7, self.home)
+        p = Path(path)
+        (p / "new.md").write_text("untracked\n")
+        (p / "kept.md").write_text("v1\n")
+        git("add", "kept.md", cwd=path)
+        git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "kept", cwd=path)
+        (p / "README.md").write_text("changed\n")
+        refs = ["new.md", "kept.md", "README.md", "gone.md", "../escape.md"]
+        self.assertEqual(worktree.uncommitted_docs(path, str(self.repo), refs),
+                         ["new.md", "README.md", "gone.md", "../escape.md"])
+        # Read-only: nothing was staged or committed by the check.
+        self.assertIn("?? new.md", git("status", "--porcelain", cwd=path))
+        self.assertEqual(worktree.uncommitted_docs(path, str(self.repo), []), [])
+
     def test_ensure_creates_isolated_worktree_with_push_blocked(self):
         path, branch = worktree.ensure(str(self.repo), 1, self.home)
         self.assertEqual(branch, "timetrace/1")

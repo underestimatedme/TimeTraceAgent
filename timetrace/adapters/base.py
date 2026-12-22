@@ -19,7 +19,12 @@ SAFETY_RULES = (
     "4. If the task is impossible or unsafe, stop and explain instead of improvising.\n"
     "5. When the task asks for structured results, write them as one JSON object to"
     " `.timetrace/out/result.json` (keys `artifacts`, `pipeline_draft` and, for a breakdown, `subtasks`);"
-    " that directory is never committed.\n"
+    " never `git add` or commit that file or directory.\n"
+    "6. Deliverables are different: every `doc` artifact you declare as a file, and every business file you"
+    " create or change that belongs in the repository's version history, must be committed locally with"
+    " `git add` / `git commit` on the current branch before you finish (never push). Never commit"
+    " `.timetrace/out` or files meant only for upload (`file` artifacts). An uncommitted doc is not delivered"
+    " and the task is reported as failed.\n"
 )
 
 # Added only for a remote Claude task run in a git worktree (build_stream_cmd, resume included), where
@@ -32,6 +37,9 @@ REMOTE_GIT_RULES = SAFETY_RULES + (
     "- Avoid the shell where a dedicated tool does the job. When Git is needed, give each simple command its own"
     " separate Bash call, in order, e.g. `git add -- notes.txt`, then `git commit -m \"Add notes\"`,"
     " then, if you need the id, `git rev-parse HEAD`.\n"
+    "- After committing, only if you need to verify it, use one short command in its own Bash call, such as"
+    " `git log -1 --name-only` or `git status --short`. Do not use `git ls-tree`, which needs extra approval,"
+    " and do not chain verification commands.\n"
     "- Never join commands in one Bash call: no &&, ||, ; or other chaining, no pipes, redirects, heredocs,"
     " newlines, or command substitution.\n"
     "- Keep the commit message a short single line of plain text, with no signature or trailer lines"
