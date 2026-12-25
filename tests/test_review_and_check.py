@@ -592,7 +592,7 @@ class ReviewArgvTest(unittest.TestCase):
         cfg = {"bin": "claude", "allowed_tools": ["Bash(rm:*)"], "extra_args": ["--dangerously-skip-permissions"],
                "permission_mode": "bypassPermissions"}
         with tempfile.TemporaryDirectory() as d, patch.object(claude, "run_streaming", fake):
-            res = claude.ClaudeAdapter(cfg, billing=object(), credentials=lambda: {}).review(
+            res = claude.ClaudeAdapter(cfg, billing=object()).review(
                 "-p review", d, str(Path(d) / "log"))
         cmd = seen["cmd"]
         self.assertTrue(res.ok)

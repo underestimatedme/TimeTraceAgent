@@ -77,7 +77,7 @@ class RunHarness(unittest.TestCase):
             scenario = Path(d) / "scenario.json"
             if provider == "claude":
                 adapter = claude.ClaudeAdapter({"bin": str(Path(__file__).with_name("fake_claude_stream.py")), "allowed_tools": []},
-                                               billing=StaticBilling(True), credentials=lambda: {})
+                                               billing=StaticBilling(True))
                 scenario.write_text(json.dumps({"turns": [[
                     {"raw": "tool says " + SENTINEL}, {"raw": "diagnosticprefix" + SENTINEL + "suffix"}, {"echo_env": "TIMETRACE_MCP_TOKEN"},
                     {"stderr": "stderr says " + SENTINEL}, {"stderr": "diagnosticprefix" + SENTINEL},

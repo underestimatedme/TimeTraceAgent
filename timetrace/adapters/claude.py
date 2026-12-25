@@ -5,13 +5,15 @@ Facts this relies on (verified 2026-09-02 on Claude Code 2.1.258):
   holds per-window utilization (0..1) and resetsAt; `rateLimitType` names the
   binding window; `status` is allowed / allowed_warning / rejected.
 - the final `result` message carries session_id, is_error, subtype, api_error_status.
-- there is NO on-demand quota query, so read_limits() returns None.
+- there is NO on-demand quota query, so read_limits() returns None. Quota comes from
+  those run events and from the statusLine hook, both of which Claude Code hands out.
+- the runner never reads Claude Code's login (credentials file or Keychain item): who is
+  signed in, and on which plan, is what `claude auth status` says.
 """
 import json
 import os
 import shutil
 import tempfile
-import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -19,7 +21,6 @@ from typing import Any, Dict, List, Optional
 from timetrace.adapters.base import REMOTE_GIT_RULES, WORK_SESSION_RULES, PLANNING_RULES, CHAT_RULES, FOLDER_RULES, IMPORT_RULES, REVIEW_RULES, SAFETY_RULES, ToolAdapter, run_streaming
 from timetrace.billing import billing_env_keys, claude_verifier
 from timetrace import run_facts, tiers, usage
-from timetrace.adapters import claude_usage
 from timetrace.config import claude_quota_probe_enabled
 from timetrace.claude_stream import run_stream
 from timetrace.mcp_access import ENV_NAME, McpAccess
@@ -327,21 +328,18 @@ class ClaudeAdapter(ToolAdapter):
     # Execution runs in a worktree take the job's TimeTrace MCP access (`mcp=`).
     supports_mcp = True
 
-    def __init__(self, cfg: Dict[str, Any], billing=None, credentials=None):
+    def __init__(self, cfg: Dict[str, Any], billing=None):
         self.cfg = cfg
-        # The local OAuth login (file, else Keychain). Tests inject a stub so
-        # they never touch the developer's real login.
-        self._credentials = credentials or (lambda: tiers.claude_oauth(self.credentials_path()))
         # Real check: `claude auth status` must report a claude.ai subscription
         # login with the first-party provider, and no API-key path may exist in
         # the environment or settings. Tests inject a StaticBilling.
         self.billing = billing or claude_verifier(cfg)
 
-    def credentials_path(self) -> Path:
-        return Path(self.cfg.get("credentials_path") or Path.home() / ".claude" / ".credentials.json")
-
     def plan_tier(self) -> Optional[str]:
-        return tiers.claude_plan_tier(self.credentials_path())
+        """The plan `claude auth status` reported with the billing verdict ("claude.ai/max"); None when unverified."""
+        verdict = self.billing.verdict()
+        method, _, plan = str(verdict.auth_method or "").partition("/")
+        return (plan.strip().lower()[:40] or None) if verdict.verified and method == "claude.ai" else None
 
     def routing_account_key(self) -> Optional[str]:
         return tiers.claude_account_key(Path(self.cfg.get("claude_json_path") or Path.home() / ".claude.json"), digest_length=64)
@@ -349,32 +347,20 @@ class ClaudeAdapter(ToolAdapter):
     def account_key(self) -> Optional[str]:
         return tiers.claude_account_key(Path(self.cfg.get("claude_json_path") or Path.home() / ".claude.json"))
 
-    def read_limits(self) -> Optional[List[Sample]]:
-        """On-demand read through the OAuth usage endpoint; None when the local
-        login is missing, expired, or the endpoint refuses."""
-        if not claude_quota_probe_enabled(self.cfg):
-            return None
-        return claude_usage.usage_samples(self._credentials(), now=time.time())
-
     def quota_unavailable_reason(self) -> str:
         """Why `can_read_quota` is false, in words the person can act on."""
         if not claude_quota_probe_enabled(self.cfg):
             return "已关闭 Claude 余量嗅探"
-        oauth = self._credentials() or {}
-        if not oauth.get("accessToken"):
-            return ("本机的 Claude Code 未登录（钥匙串里没有可用令牌），读不到额度；"
-                    "请在本机运行 claude auth login")
-        return "本机的 Claude Code 登录已过期；请在本机运行 claude auth login"
+        return "Claude 没有主动查询；额度在每次任务运行时更新，本机另由状态栏钩子更新"
 
     def capabilities(self) -> Dict[str, bool]:
-        # Implemented surface: records runs, reads quota on demand through the
-        # OAuth usage endpoint when a local login exists, dispatches headless,
-        # resumes the original session via `--resume`. Zero-spend comes only
-        # from the billing verdict; unverified keeps the gate closed.
+        # Implemented surface: records runs (with the quota they report),
+        # dispatches headless, resumes the original session via `--resume`.
+        # No on-demand quota read: that would take Claude Code's own login token.
+        # Zero-spend comes only from the billing verdict; unverified keeps the gate closed.
         return merge_capabilities({
             "can_record": True,
-            "can_read_quota": (claude_quota_probe_enabled(self.cfg)
-                               and bool((self._credentials() or {}).get("accessToken"))),
+            "can_read_quota": False,
             "can_dispatch": True,
             "can_resume": True,
             "can_interact": True,

@@ -1,5 +1,7 @@
 # 从连接电脑到查看第一个成果
 
+> **版本提示**　本文描述的是开发分支。下文固定的 v0.6.25 安装命令仍会安装旧版。停止读取 Claude Code 登录凭据的改动尚未包含在该版本中。
+
 适用：刻迹 Flutter 客户端与 TimeTraceAgent 0.6.2 或更新版本。手机需使用支持“生成并开始”和成果反馈的新版刻迹。
 
 ## 先准备什么
@@ -11,7 +13,7 @@
 
 ## 1. 在 Mac 安装 Agent
 
-新绑定最低要求 0.5.1，推荐使用最新版本（当前为 [0.6.2](releases/0.6.2.md)）。
+新绑定最低要求 0.5.1，推荐使用[最新发布版本](https://github.com/underestimatedme/TimeTraceAgent/releases)。
 
 **首次安装**推荐用 Homebrew：
 
@@ -26,7 +28,7 @@ tta setup
 也可以用 pipx 从发布 tag 安装，需要 Python 3.9 或更新版本和 Git：
 
 ```sh
-pipx install "git+https://github.com/underestimatedme/TimeTraceAgent.git@v0.6.2"
+pipx install "git+https://github.com/underestimatedme/TimeTraceAgent.git@v0.6.25"
 tta --version
 tta setup
 ```

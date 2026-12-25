@@ -1,5 +1,7 @@
 # TimeTraceAgent（刻迹电脑端）
 
+> **版本提示**　本文描述的是开发分支。下文固定的 v0.6.25 安装命令仍会安装旧版。停止读取 Claude Code 登录凭据的改动尚未包含在该版本中。
+
 给 Claude Code 和 Codex 排任务的无人值守队列，也是刻迹 iOS App 的电脑端 Runner：手机派任务，这台 Mac 用你已经登录的 `claude` / `codex` 执行。撞到限额就睡到重置时间，再用原会话续接；顺手把两个工具每个限额桶的余量采样进 SQLite。
 
 命令是 `timetrace`，短名 `tts`，保留兼容入口 `tta`，三者完全等价。Python 3.9+，目前支持 macOS；浏览器验收使用安装包声明的 Playwright 依赖，首次使用时下载 Chromium。Apache-2.0 许可（见 `LICENSE`）；安全问题请按 `SECURITY.md` 私下报告。
@@ -84,7 +86,7 @@ Claude Code 在派发的任务里用 AskUserQuestion 提问时，问题会出现
 
 ## 0.6.7：可关闭 Claude 余量嗅探
 
-`timetrace config set claude.quota_probe false` 会关闭 Claude 后台余量查询和 TimeTrace 的 Claude 状态栏采集。设置保存在 `~/.timetrace/config.json`，Homebrew 升级会沿用。Codex 余量查询和 Claude 任务执行继续可用。详见 [0.6.7 发布说明](docs/releases/0.6.7.md)。
+`timetrace config set claude.quota_probe false` 会关闭 TimeTrace 的 Claude 状态栏采集（后台余量查询已在后续版本移除，见「隐私与数据流向」）。设置保存在 `~/.timetrace/config.json`，Homebrew 升级会沿用。Codex 余量查询和 Claude 任务执行继续可用。详见 [0.6.7 发布说明](docs/releases/0.6.7.md)。
 
 升级：`brew update && brew upgrade timetraceagent`，然后在任务结束后执行 `timetrace agent install`。
 
@@ -253,7 +255,7 @@ timetrace workspace check remove TimeTrace build
 
 0.5.2 包含只读开发状态采集、Git 读取失败时的正确报告，以及多电脑时间偏差导致事件回执失败的修复。先部署包含 `server_now` 的 Valley 服务端，再升级 Agent。旧服务端缺少该字段时仍使用本地时间；已持久化的事件保持原时间戳，系统时钟仍应同步。
 
-此版本正在准备发布；下面的安装命令仍指向已发布的 0.5.1。发布和 Homebrew 更新完成后再切换安装指引。升级不要求重新绑定电脑。详情见 [0.5.2 发布清单](docs/releases/0.5.2.md)。
+升级不要求重新绑定电脑。详情见 [0.5.2 发布清单](docs/releases/0.5.2.md)。
 
 ## 安装
 
@@ -263,8 +265,9 @@ timetrace workspace check remove TimeTrace build
 # 1) Homebrew（推荐）；升级用 brew upgrade timetraceagent
 brew install underestimatedme/timetrace/timetraceagent
 
-# 2) pipx：直接从 GitHub 的发布 tag 安装；升级时把 tag 换成新版本再加 --force
-pipx install "git+https://github.com/underestimatedme/TimeTraceAgent.git@v0.6.3"
+# 2) pipx：直接从 GitHub 的发布 tag 安装；最新 tag 见 https://github.com/underestimatedme/TimeTraceAgent/releases
+#    升级时把 tag 换成新版本再加 --force
+pipx install "git+https://github.com/underestimatedme/TimeTraceAgent.git@v0.6.25"
 
 # 3) 从源码运行：把启动脚本软链到 PATH 里（改代码立即生效）
 git clone https://github.com/underestimatedme/TimeTraceAgent.git && cd TimeTraceAgent
@@ -302,12 +305,14 @@ timetrace setup --repo ~/code/a --repo ~/code/b --no-pair --no-agent --no-status
 iPhone ──任务──▶ TimeTrace 云（Valley）◀──出站 HTTPS 轮询── timetrace agent（你的 Mac）──▶ claude / codex（本机登录）
 ```
 
-- **离开本机的**：电脑名、登记仓库的文件夹名和默认分支名（不含绝对路径）、工具名/套餐等级/零付费核验结论、额度百分比与重置时间；
+- **离开本机的**：电脑名、登记仓库的文件夹名和默认分支名、工具名/套餐等级/零付费核验结论、额度百分比与重置时间；
+  可供登记的本机 Git 仓库清单（最多 60 个，含名称和**绝对路径**，来自已登记仓库的同级目录和 `~/Projects`、`~/projects`、`~/Developer`、`~/code`），用于在网页上选择仓库；
+  交付提交时供审阅的本次改动差异（脱敏后最多 18000 字节）、最多 4 个改动过的 `.html`/`.md`/`.txt` 小文件，以及任务声明为成果的文档和文件（每次最多 5 个文件，每个不超过 20 MB）；
   任务事件的状态、错误信息、模型最后一条回复的前 1000 字，以及（`upload_output_tail` 为 true 时）运行日志末尾最多 8000 字节；
   一次运行结束（完成、失败、被中断、等额度、取消或停止）时，本次运行用掉的 token 数（输入、输出、缓存读取、缓存写入四个数）与模型名，用于「AI 用量」统计。
   所有文本在写入本地待发队列之前先做密钥脱敏（`timetrace/redact.py`：AWS/阿里云 AccessKey、GitHub/OpenAI/Anthropic/Slack/Google token、JWT、PEM 私钥、`xxx_TOKEN=…` 之类的赋值、Bearer 头、URL 里的密码）。
-- **额度读取**：Claude Code 的 OAuth access token 只发给 `https://api.anthropic.com/api/oauth/usage`（与 Claude Code 自己的 `/usage` 相同的调用）。
-- **从不离开本机的**：Claude/Codex 的登录凭据与 API key、仓库文件与 diff、任务分支（从不推送）、完整运行日志。
+- **Claude 的登录与额度**：不读取 Claude Code 的登录凭据（`~/.claude/.credentials.json` 和钥匙串），也不直接请求 Anthropic。登录状态和套餐来自 `claude auth status`，额度来自任务运行时 Claude Code 输出的限额信息和状态栏钩子。
+- **从不离开本机的**：Claude/Codex 的登录凭据与 API key、上述审阅材料与声明成果以外的仓库内容、任务分支（从不推送）、完整运行日志。
 - 不想上传任何运行输出：`timetrace config set upload_output_tail false`。脱敏是尽力而为，识别常见格式；仓库里有特殊格式的密钥时建议关掉。
 
 完整的威胁模型和审查结论见 `docs/SECURITY_REVIEW.md`，数据清单见 `SECURITY.md`。
@@ -523,7 +528,7 @@ API key、替代端点、第三方 provider 或配置问题需要按提示手动
 | 终端（timetrace 无头运行） | `codex exec` 结束后立刻 `account/rateLimits/read` | 每次 `claude -p` 的 `rate_limit_event` |
 | 软件（你自己在 Codex 应用 / Claude Code 里用） | 同一接口，服务端真值，天然包含应用内消耗 | **`timetrace statusline`**：挂进 Claude Code 状态栏，每次刷新把 `rate_limits` 写进库 |
 
-关闭 Claude 的主动余量查询和状态栏采集：
+关闭 Claude 的状态栏采集：
 
 ```bash
 timetrace config set claude.quota_probe false
