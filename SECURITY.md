@@ -4,7 +4,7 @@
 
 | Version | Supported |
 | --- | --- |
-| 0.3.x (current `main`) | yes |
+| latest 0.6.x release (current `main`) | yes |
 | older | no, please upgrade |
 
 Security fixes land on `main` and ship in the next release.
@@ -34,8 +34,26 @@ computer's runner token:
   path), its folder name and default branch name; for each AI tool its name,
   whether it passed the zero-spend check, whether the binary is installed and
   the subscription tier (e.g. `max`, `plus`).
+- **Repositories you could register:** so that a repository can be picked on the
+  TimeTrace web, the inventory also lists up to 60 Git repositories found next to
+  the registered ones and directly under `~/Projects`, `~/projects`,
+  `~/Developer` and `~/code`: name and **absolute path**
+  (`timetrace/web_workspace.py`). Nothing inside them is read.
 - **Quota readings:** percent used, reset time and window length per quota
   window, grouped by an opaque 8-hex digest of the tool account.
+- **Material to review a delivery:** when a run delivers a commit in a registered
+  repository, the diff of that delivery (redacted, cut at 18,000 bytes, lock
+  files left out) and up to 4 changed `.html`, `.md` or `.txt` files of at most
+  8,000 bytes each (`timetrace/review_artifacts.py`). Documents a run declares as
+  its results are sent as text, at most 64 KiB in total, and files it declares
+  are uploaded as they are: at most 5 per run, 20 MB each
+  (`timetrace/results.py`).
+- **Web previews:** when the delivered commit holds a browser app (an
+  `index.html` at the root or in `dist/`, `build/` or `out/`), its page, scripts,
+  styles and images, at most 120 files and 1.4 MB (`timetrace/app_preview.py`).
+- **READMEs of project folders:** for a registered parent folder, the names of
+  its direct subfolders and up to 2,048 bytes of each one's README, redacted
+  (`timetrace/project_directories.py`).
 - **Task events:** status (`running`, `completed`, `failed`, …), timestamps,
   error messages, up to 1000 characters of the model's final message, and, when
   `upload_output_tail` is `true` (the default), up to 8000 bytes from the end of
@@ -53,20 +71,18 @@ computer's runner token:
   any kind, not even a title (the record's title is always empty), and no
   command output, file paths or file contents (`timetrace/local_sessions.py`).
 
-To Anthropic: Claude Code's own OAuth access token is sent to
-`https://api.anthropic.com/api/oauth/usage` to read your quota, the same call
-Claude Code's `/usage` makes.
-
 The AI tools themselves (Claude Code, Codex) talk to their vendors as they
-always do; timetrace does not change what they send.
+always do; timetrace does not change what they send. timetrace itself never calls
+Anthropic, and never reads Claude Code's login (`~/.claude/.credentials.json` or
+its Keychain item): the plan and sign-in state come from `claude auth status`, and
+quota from what Claude Code prints in a run or hands to its status line.
 
 ## What never leaves this computer
 
-- Claude Code and Codex logins: OAuth tokens (except the usage call above),
-  refresh tokens, API keys, the Keychain items and auth files they live in.
-- Your repositories: files, diffs, commits and branches stay local. Task
-  branches are never pushed.
-- Absolute repository paths (only the folder name is sent).
+- Claude Code and Codex logins: OAuth tokens, refresh tokens, API keys, the
+  Keychain items and auth files they live in.
+- The rest of your repositories: only what is listed above is sent, never a
+  whole repository. Task branches are never pushed.
 - Full run logs (only the redacted tail, and only if `upload_output_tail` is on).
 
 Turn uploads of run output off with:

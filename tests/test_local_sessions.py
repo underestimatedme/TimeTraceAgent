@@ -936,7 +936,7 @@ class FourthReviewRegressionTest(Lifecycle):
             seen["sid"] = cmd[cmd.index("--session-id") + 1]
             return 1, ['{"type": "assistant", "message": {}}'] * 10_000  # no line carries the session id
 
-        adapter = claude.ClaudeAdapter({"bin": "claude"}, billing=object(), credentials=lambda: {})
+        adapter = claude.ClaudeAdapter({"bin": "claude"}, billing=object())
         with patch.object(claude, "run_streaming", long_output):
             for run in (lambda: adapter.chat("q", self.cwd, "", "/dev/null"),
                         lambda: adapter.review("q", self.cwd, "/dev/null"),

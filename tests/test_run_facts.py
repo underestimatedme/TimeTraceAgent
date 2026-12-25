@@ -271,7 +271,7 @@ class ClaudeCommandsTest(unittest.TestCase):
             def fake(cmd, *args, on_line=None, on_message=None, **kwargs):
                 return printed(output, on_line, on_message)
             with patch.object(claude, "run_streaming", fake), patch.object(claude, "run_stream", fake):
-                return call(claude.ClaudeAdapter({"bin": "claude"}, billing=object(), credentials=lambda: {}))
+                return call(claude.ClaudeAdapter({"bin": "claude"}, billing=object()))
 
         expected = {"commands": {"ran": 2, "failed": 1}, "tests": {"ran": 0, "failed": 0}}
         with tempfile.TemporaryDirectory() as d:

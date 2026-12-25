@@ -120,8 +120,8 @@ class HealthTest(unittest.TestCase):
 
             class Claude:
                 billing = Verdict(True)
-                def credentials_path(self):
-                    return d / "creds.json"
+                def account_key(self):
+                    return None
 
             class Codex:
                 billing = Verdict(False, "not_logged_in")

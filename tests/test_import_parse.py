@@ -298,7 +298,7 @@ class ImportArgvTest(unittest.TestCase):
         cfg = {"bin": "claude", "allowed_tools": ["Bash(rm:*)"], "extra_args": ["--dangerously-skip-permissions"],
                "permission_mode": "bypassPermissions"}
         with tempfile.TemporaryDirectory() as d, patch.object(claude, "run_streaming", fake):
-            res = claude.ClaudeAdapter(cfg, billing=object(), credentials=lambda: {}).parse_import(
+            res = claude.ClaudeAdapter(cfg, billing=object()).parse_import(
                 "-p conversation", d, str(Path(d) / "log"))
         cmd = seen["cmd"]
         self.assertTrue(res.ok)

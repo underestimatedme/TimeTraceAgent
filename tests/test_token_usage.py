@@ -143,7 +143,7 @@ class ClaudeUsageTest(unittest.TestCase):
             seen["cmd"] = cmd
             return printed(result_lines(cmd), on_line, on_message)
         with patch.object(claude, "run_streaming", fake), patch.object(claude, "run_stream", fake):
-            adapter = claude.ClaudeAdapter({"bin": "claude"}, billing=object(), credentials=lambda: {})
+            adapter = claude.ClaudeAdapter({"bin": "claude"}, billing=object())
             return call(adapter), seen["cmd"]
 
     def test_every_dispatched_run_path_reports_usage(self):
@@ -546,8 +546,7 @@ class LongOutputUsageTest(unittest.TestCase):
         events = [{"type": "stream_event", "event": {"i": i}} for i in range(LONG)]
         with tempfile.TemporaryDirectory() as tmp:
             claude_bin = tool(Path(tmp) / "claude", [result("one", 100, 10)] + events + [result("two", 20, 5)])
-            adapter = claude.ClaudeAdapter({"bin": claude_bin, "timeout_seconds": 60}, billing=object(),
-                                           credentials=lambda: {})
+            adapter = claude.ClaudeAdapter({"bin": claude_bin, "timeout_seconds": 60}, billing=object())
             res = adapter.start("go", tmp, str(uuid.uuid4()), str(Path(tmp) / "run.log"))
             self.assertTrue(res.ok, res.error)
             self.assertEqual(res.output, "two")
@@ -564,8 +563,7 @@ class LongOutputUsageTest(unittest.TestCase):
             fake = Path(tmp) / "claude"
             fake.write_text("#!" + sys.executable + "\n" + Path(FAKE).read_text())
             fake.chmod(0o700)
-            adapter = claude.ClaudeAdapter({"bin": str(fake), "timeout_seconds": 60}, billing=object(),
-                                           credentials=lambda: {})
+            adapter = claude.ClaudeAdapter({"bin": str(fake), "timeout_seconds": 60}, billing=object())
             with patch.dict(os.environ, {"TT_FAKE_SCENARIO": str(scenario)}):
                 res = adapter.start("go", tmp, str(uuid.uuid4()), str(Path(tmp) / "run.log"), control=Recorder())
             self.assertEqual(res.output, "two")

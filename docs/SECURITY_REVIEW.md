@@ -160,7 +160,8 @@ redirect behaviour for the OAuth token.
 *Fix.* `CloudClient` requires `https` (plain `http` only for loopback test
 servers), uses an opener that refuses every 3xx, sends the token with
 `add_unredirected_header`, caps bodies at 1 MiB and percent-escapes path
-segments. `claude_usage` uses the same opener and a 256 KiB cap. TLS
+segments. `claude_usage` used the same opener and a 256 KiB cap until it was
+removed after 0.6.25. TLS
 verification uses Python's default context (certificate and hostname checked).
 
 ### M-4 `~/.timetrace` was readable by other local users
@@ -204,16 +205,15 @@ worktrees.
   re-checked before every spawn, billing variables removed. If the user widens
   `permission_mode` (e.g. `bypassPermissions`), `allowed_tools`, `sandbox` or
   `extra_args`, these guarantees no longer hold; that is an explicit choice.
-- **I-2 Transport.** Timeouts: Valley 30 s, usage endpoint 15 s, `auth status`
+- **I-2 Transport.** Timeouts: Valley 30 s, `auth status`
   / `login status` 20 s (at a lease's gate: up to the lease time left less the
   15 s hold margin, at most 60 s, never past the lease itself, and not started
   once the lease has no time left; the probe is still fresh and must still
   verify), Codex app-server 15 s. No certificate pinning.
-- **I-3 Credential reads** (`tiers.py`, `claude_usage.py`). Only the plan tier
-  string and opaque digests leave `tiers.py`; the Keychain secret is read from
-  `security … -w` stdout (never argv) and not logged. The OAuth access token
-  goes only to the hard-coded `https://api.anthropic.com/api/oauth/usage`, and
-  never when expired.
+- **I-3 Credential reads** (`tiers.py`). Claude Code's login is not read at all:
+  the plan comes from `claude auth status`, and the usage-endpoint call that used
+  its OAuth token (`claude_usage.py`, up to 0.6.25) has been removed. From Codex's
+  `auth.json` only the plan tier string and opaque digests leave `tiers.py`.
 - **I-4 Pairing.** The QR code holds only the 8-character user code and the
   display name; the device code is never printed. Someone who gets a victim to
   approve *their* code binds the attacker's computer to the victim's account
@@ -828,7 +828,7 @@ the runner checked it (contract: [version-inheritance.md](version-inheritance.md
   `tests/test_shutdown.py`, `tests/test_process.py`,
   `ios/scripts/tests/test_asc_submit.py` (fake HTTP layer, no network).
 - Unit tests for every fix (`tests/test_worktree.py`, `test_codex_adapter.py`,
-  `test_claude_adapter.py`, `test_cloud.py`, `test_claude_usage.py`,
+  `test_claude_adapter.py`, `test_cloud.py`, `test_claude_login_untouched.py`,
   `test_redact.py`, `test_agent.py`, `test_process.py`, `test_config.py`,
   `test_cli.py`, `test_db.py`).
 - Sandbox behaviour checked with `codex sandbox -c … -- sh -c '…'` on Codex

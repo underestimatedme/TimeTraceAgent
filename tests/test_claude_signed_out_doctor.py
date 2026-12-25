@@ -32,7 +32,7 @@ class SignedOutDoctorTest(unittest.TestCase):
         binary = fake_claude(self.dir / "claude", self.log, code, stdout)
         cfg = {"bin": binary}
         verifier = BillingVerifier(lambda now: billing.verify_claude(cfg, env={}, settings_path=str(self.dir / "no-settings.json"), now=now))
-        adapter = ClaudeAdapter(cfg, billing=verifier, credentials=lambda: None)
+        adapter = ClaudeAdapter(cfg, billing=verifier)
         with patch("timetrace.cloud.CloudClient", side_effect=AssertionError("doctor must not report")):
             return cli._tool_check("claude", {"claude": cfg}, {"claude": adapter})
 

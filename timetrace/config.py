@@ -52,9 +52,7 @@ DEFAULTS: Dict[str, Any] = {
         # Setting sources Claude Code loads for unattended runs. "user" only:
         # project settings live in the (model-writable) worktree.
         "setting_sources": "user",
-        # Where Claude Code keeps its OAuth login; None = ~/.claude/.credentials.json,
-        # falling back to the macOS Keychain item Claude Code uses.
-        "credentials_path": None,
+        # Quota collection through the statusLine hook.
         "quota_probe": True,
     },
     "codex": {

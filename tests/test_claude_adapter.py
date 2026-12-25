@@ -215,8 +215,7 @@ class StreamAdapterTest(unittest.TestCase):
         scenario = self.d / "s.json"
         scenario.write_text(json.dumps({"turns": turns}))
         fake = str(Path(__file__).with_name("fake_claude_stream.py"))
-        adapter = claude.ClaudeAdapter({"bin": fake, "allowed_tools": []}, billing=StaticBilling(True),
-                                       credentials=lambda: {})
+        adapter = claude.ClaudeAdapter({"bin": fake, "allowed_tools": []}, billing=StaticBilling(True))
         cancel = threading.Event()
         control = RunControl("j1", self.d / "home", cancel, root=str(self.d), user_home=str(self.d / "user"))
         stop = threading.Event()
@@ -282,7 +281,7 @@ class McpInjectionTest(unittest.TestCase):
     def adapter(self):
         from timetrace.billing import StaticBilling
         fake = str(Path(__file__).with_name("fake_claude_stream.py"))
-        return claude.ClaudeAdapter({"bin": fake, "allowed_tools": []}, billing=StaticBilling(True), credentials=lambda: {})
+        return claude.ClaudeAdapter({"bin": fake, "allowed_tools": []}, billing=StaticBilling(True))
 
     def run_fake(self, turns, mcp, resume=False, cancel=None, control=True, exit_code=0, log="run.log"):
         import os, threading

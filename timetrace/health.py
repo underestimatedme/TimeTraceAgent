@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from timetrace import folder, tiers, worktree
+from timetrace import folder, worktree
 
 GIT_TIMEOUT_SECONDS = 20
 MAX_WORKSPACES = 100
@@ -53,7 +53,8 @@ def login_state(verdict: Any, credentials_present: bool) -> str:
 
 def claude_login(adapter: Any) -> str:
     try:
-        present = bool(tiers.claude_oauth(adapter.credentials_path()))
+        # ~/.claude.json names the account Claude Code last signed in with; its login itself is not read.
+        present = adapter.account_key() is not None
     except Exception:
         present = False
     return login_state(_verdict(adapter), present)

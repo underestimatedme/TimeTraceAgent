@@ -69,7 +69,7 @@ class ClaudeChatCmdTest(unittest.TestCase):
         original = claude.run_streaming
         claude.run_streaming = fake_run
         try:
-            ad = claude.ClaudeAdapter({"bin": "claude"}, billing=object(), credentials=lambda: {})
+            ad = claude.ClaudeAdapter({"bin": "claude"}, billing=object())
             res = ad.chat("explain", "/repo", "", "/dev/null")
         finally:
             claude.run_streaming = original
