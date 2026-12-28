@@ -241,6 +241,19 @@ class CodexRerouteTest(unittest.TestCase):
         self.assertEqual(len(run.calls), 1 if verdict.verified else 0)
         return verdict.reason
 
+    def test_a_login_changed_while_the_status_command_runs_blocks(self):
+        for auth, reason in (({"auth_mode": "apikey", "OPENAI_API_KEY": "k"}, "auth_method_not_subscription:apikey"),
+                             ({"auth_mode": "chatgpt", "OPENAI_API_KEY": "k"}, "api_key_fallback_in_auth_file")):
+            with self.subTest(reason=reason):
+                (self.home / "auth.json").write_text('{"auth_mode": "chatgpt", "OPENAI_API_KEY": null}')
+
+                def run(cmd, timeout):
+                    (self.home / "auth.json").write_text(json.dumps(auth))
+                    return 0, "Logged in using ChatGPT\n"
+                verdict = billing.verify_codex({"bin": "codex"}, run=run, env={},
+                                               auth_path=str(self.home / "auth.json"), now=1.0)
+                self.assertEqual((verdict.verified, verdict.reason), (False, reason))
+
     def test_other_endpoint_or_provider_blocks(self):
         cases = (
             ("openai_base_url = %s\n" % self.GATEWAY, "openai_base_url"),

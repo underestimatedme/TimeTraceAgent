@@ -73,7 +73,8 @@ def live_dispatch_problem(adapter: Any, resuming: bool = False) -> str:
     verdict = getattr(getattr(adapter, "billing", None), "verdict", None)
     if callable(verdict):
         try:
-            verdict(force=True)  # cached by the verifier, which the capabilities below read
+            if verdict(force=True).verified is not True:
+                return "billing_unverified"
         except Exception:
             return "billing_unverified"
     return adapter_dispatch_problem(adapter, resuming)
@@ -109,6 +110,9 @@ def enforce_spawn_authority(cancel_event=None) -> None:
             raise DispatchDenied("authority_unavailable") from exc
         if reason:
             raise DispatchDenied(reason)
+        # The check may have run a status command for many seconds: a stop that arrived meanwhile still counts.
+        if cancel_event is not None and cancel_event.is_set():
+            raise DispatchDenied("cancelled")
 
 
 class LockBusy(RuntimeError):

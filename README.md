@@ -500,7 +500,8 @@ Runner 只在「运行任务不可能产生新增费用」时才派发。这不�
   Claude 的 `settings.json` 里不能有 `apiKeyHelper` 或上述 `env`。
   Codex 的 `config.toml`（`$CODEX_HOME`、`/etc/codex`，以及 `-p` 指定的配置）里不能用 `openai_base_url`、`chatgpt_base_url` 或 `model_provider`
   把请求改到 OpenAI 以外（例如 magpie 这类本机网关），`codex.extra_args` 里也不能；这时 `codex login status` 仍会显示已用 ChatGPT 登录。
-  只定义而没有选用的 `[model_providers.x]` 不受影响，但在别的 provider 上开始的会话不能续接。
+  只定义而没有选用的 `[model_providers.x]` 不受影响，但在别的 provider 上开始的会话不能续接（由 Codex 自己拒绝，已用下述版本实测：codex-cli 0.171.0、0.172.0 和 0.180.0-alpha.5.1）。
+  公司通过 macOS 设备管理下发的 Codex 设置不在核验范围内。
 - 无论核验结果如何，启动工具进程时这些变量都会从子进程环境中剔除，订阅工具不会经由它们切到按量计费。
 
 核验通过时 adapter 的 `can_enforce_zero_spend` 为 true；否则为 false 并带机器可读原因

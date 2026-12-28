@@ -327,9 +327,6 @@ def _codex_route_problem(cfg: Mapping[str, object], home: Path) -> str:
     [model_providers.x] table nothing selects changes nothing for a new run (a thread started on it is refused by the
     provider the adapter names, see adapters/codex.py). Values are never put in the reason: an address may carry a
     credential."""
-    if not home.is_absolute():
-        # Codex would read a relative CODEX_HOME from the task's directory, not from this one.
-        return "codex_config_unreadable"
     args = cfg.get("extra_args") or []
     if not isinstance(args, (list, tuple)):
         return "codex_args_reroute"
@@ -429,32 +426,39 @@ def verify_codex(cfg: Mapping[str, object], run: Callable[[Sequence[str], float]
     if reason:
         return _unverified("codex", reason, "", now)
 
-    auth_file = Path(auth_path or (Path(env.get("CODEX_HOME") or (Path.home() / ".codex")) / "auth.json"))
+    home = Path(auth_path).parent if auth_path else Path(env.get("CODEX_HOME") or (Path.home() / ".codex"))
+    mode, reason = _codex_files_problem(cfg, home)
+    if reason:
+        return _unverified("codex", reason, mode, now)
+    verdict = _status_probe("codex", [str(cfg.get("bin", "codex")), "login", "status"], run, mode, now,
+                            lambda code, output: _codex_status_verdict(code, output, mode, now))
+    if verdict.verified:
+        # The status command can take a minute on a loaded Mac: the login and the configuration may have changed since.
+        mode, reason = _codex_files_problem(cfg, home)
+        if reason:
+            return replace(verdict, verified=False, reason=reason, auth_method=mode)
+    return verdict
+
+
+def _codex_files_problem(cfg: Mapping[str, object], home: Path) -> Tuple[str, str]:
+    """(auth_mode of auth.json, why the files in `home` rule out a run on the ChatGPT login, or "")."""
+    if not home.is_absolute():
+        # Codex would read a relative CODEX_HOME from the task's directory, not from this one.
+        return "", "codex_config_unreadable"
     auth: Dict[str, object] = {}
     try:
-        loaded = json.loads(auth_file.read_text(encoding="utf-8"))
+        loaded = json.loads((home / "auth.json").read_text(encoding="utf-8"))
         auth = loaded if isinstance(loaded, dict) else {}
     except FileNotFoundError:
         pass
     except (OSError, ValueError, RecursionError):
-        return _unverified("codex", "auth_file_unreadable", "", now)
+        return "", "auth_file_unreadable"
     mode = str(auth.get("auth_mode") or "")
     if mode and mode != "chatgpt":
-        return _unverified("codex", "auth_method_not_subscription:" + mode, mode, now)
+        return mode, "auth_method_not_subscription:" + mode
     if auth.get("OPENAI_API_KEY"):
-        return _unverified("codex", "api_key_fallback_in_auth_file", mode, now)
-    reason = _codex_route_problem(cfg, auth_file.parent)
-    if reason:
-        return _unverified("codex", reason, mode, now)
-
-    verdict = _status_probe("codex", [str(cfg.get("bin", "codex")), "login", "status"], run, mode, now,
-                            lambda code, output: _codex_status_verdict(code, output, mode, now))
-    if verdict.verified:
-        # The status command can take a minute on a loaded Mac: what was read before it may have changed.
-        reason = _codex_route_problem(cfg, auth_file.parent)
-        if reason:
-            return replace(verdict, verified=False, reason=reason)
-    return verdict
+        return mode, "api_key_fallback_in_auth_file"
+    return mode, _codex_route_problem(cfg, home)
 
 
 def _codex_status_verdict(code: int, output: str, mode: str, now: float) -> BillingVerdict:
