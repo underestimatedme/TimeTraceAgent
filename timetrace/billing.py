@@ -8,7 +8,8 @@ charges. For the two coding CLIs that is true exactly when
    Claude Code, ChatGPT plan for Codex), not an API key; and
 2. no API-key billing path is reachable from the dispatched process: no
    provider key / token / alternative endpoint in the environment, no
-   `apiKeyHelper` or key in Claude's settings, no stored key in Codex's auth file.
+   `apiKeyHelper` or key in Claude's settings, no stored key in Codex's auth file,
+   no other model endpoint in Codex's configuration or extra arguments.
 
 The check is read-only (`claude auth status`, `codex login status`); it never
 starts a model run, so verifying costs nothing. Anything unknown stays
@@ -30,7 +31,13 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Callable, Dict, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from urllib.parse import urlsplit
+
+try:
+    import tomllib
+except ImportError:  # Python 3.9 and 3.10
+    tomllib = None
 
 # Environment variables through which each CLI could bill an API key or route to
 # a metered endpoint. Removing them from the dispatched process closes the
@@ -146,7 +153,10 @@ _REASON_CATEGORIES = frozenset((
     "api_key_fallback_in_env", "settings_unreadable", "api_key_helper_configured", "api_key_fallback_in_settings",
     "auth_status_unavailable", "not_logged_in", "auth_method_not_subscription", "api_provider_not_first_party",
     "subscription_unknown", "auth_status_unparseable", "auth_file_unreadable", "api_key_fallback_in_auth_file",
+    "codex_config_reroute", "codex_config_unreadable", "codex_args_reroute",
 ))
+# The Codex settings that decide where its requests go (see _codex_route_problem).
+CODEX_ROUTE_KEYS = ("openai_base_url", "chatgpt_base_url", "model_provider")
 _ENV_KEY_REASONS = ("api_key_fallback_in_env", "api_key_fallback_in_settings")
 _ALL_ENV_KEYS = frozenset(key for keys in BILLING_ENV_KEYS.values() for key in keys)
 _UNAVAILABLE_DETAIL = re.compile(r"exit_-?\d{1,3}|no_lease_time|[A-Z][A-Za-z0-9_]{0,63}")
@@ -173,6 +183,7 @@ def log_summary(verdict: object) -> str:
         if category not in _REASON_CATEGORIES:
             text = "other"
         elif (detail in _ALL_ENV_KEYS if category in _ENV_KEY_REASONS
+              else detail in CODEX_ROUTE_KEYS if category == "codex_config_reroute"
               else category == "auth_status_unavailable" and _UNAVAILABLE_DETAIL.fullmatch(detail)):
             text = category + ":" + detail
         else:
@@ -295,6 +306,99 @@ def _claude_status_verdict(code: int, output: str, now: float) -> BillingVerdict
     return BillingVerdict(provider="claude", verified=True, reason="", auth_method=method + "/" + plan, verified_at=now)
 
 
+# Read by Codex besides $CODEX_HOME/config.toml, on a Mac that has them. (Settings an organisation pushes through macOS
+# managed preferences, com.openai.codex, are not read here.)
+CODEX_SYSTEM_CONFIGS = (Path("/etc/codex/config.toml"), Path("/etc/codex/managed_config.toml"))
+
+
+def _codex_route_problem(cfg: Mapping[str, object], home: Path) -> str:
+    """Why a dispatched `codex` might not send its requests to OpenAI on the ChatGPT login, or "".
+
+    `codex login status` answers "Logged in using ChatGPT" whatever the configuration says, while `openai_base_url`
+    or `model_provider` sends every model request somewhere else (a local gateway such as magpie, which may hold
+    metered keys). `chatgpt_base_url` moves the account requests Codex asks how to route a workspace. A
+    [model_providers.x] table nothing selects changes nothing, and Codex ignores all of these keys in a project's own
+    .codex/config.toml. Values are never put in the reason: an address may carry a credential."""
+    files = [*CODEX_SYSTEM_CONFIGS, home / "config.toml"]
+    args = cfg.get("extra_args") or []
+    if not isinstance(args, (list, tuple)):
+        return "codex_args_reroute"
+    args = [str(arg) for arg in args]
+    for index, arg in enumerate(args):
+        if arg == "--oss" or any(key in arg for key in CODEX_ROUTE_KEYS):
+            return "codex_args_reroute"
+        # `-p NAME` layers $CODEX_HOME/NAME.config.toml on top of config.toml.
+        match = re.fullmatch(r"(?:-p|--profile)(?:=?(.+))?", arg, re.DOTALL)
+        if match:
+            name = match.group(1) or (args[index + 1] if index + 1 < len(args) else "")
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+                return "codex_args_reroute"
+            files.append(home / (name + ".config.toml"))
+    for path in files:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            return "codex_config_unreadable"
+        try:
+            key = _codex_route_key(text)
+        except ValueError:  # includes tomllib.TOMLDecodeError
+            return "codex_config_unreadable"
+        if key:
+            return "codex_config_reroute:" + key
+    return ""
+
+
+def _codex_route_key(text: str) -> str:
+    """The setting in this config.toml that takes requests off OpenAI's own endpoints, or ""."""
+    if tomllib is None:
+        return _codex_route_key_by_line(text)
+    config = tomllib.loads(text)
+    tables: List[Mapping[str, object]] = [config]
+    # Older Codex versions: `profile = "x"` selects [profiles.x]. Current ones refuse to start with it.
+    profiles = config.get("profiles")
+    if isinstance(profiles, dict) and "profile" in config:
+        tables += [table for table in profiles.values() if isinstance(table, dict)]
+    for table in tables:
+        for key in CODEX_ROUTE_KEYS:
+            if key in table and not _codex_default_route(key, table[key]):
+                return key
+    return ""
+
+
+def _codex_default_route(key: str, value: object) -> bool:
+    if value == "":  # Codex reads an empty address as not set
+        return key != "model_provider"
+    if key == "model_provider":
+        return value == "openai"
+    if key == "chatgpt_base_url" and isinstance(value, str):
+        try:
+            url = urlsplit(value)
+            return url.scheme == "https" and url.netloc == "chatgpt.com"
+        except ValueError:
+            return False
+    return False
+
+
+_ROUTE_KEY_IN_LINE = re.compile(r"(openai_base_url|chatgpt_base_url|model_provider)(?!s)")
+_PLAIN_DEFAULT_PROVIDER = re.compile(r"""\s*model_provider\s*=\s*["']openai["']\s*(?:#.*)?""")
+
+
+def _codex_route_key_by_line(text: str) -> str:
+    """Without a TOML parser (Python before 3.11): any mention of a route setting outside a comment line counts, also
+    one a parser would find harmless. A key spelled with escapes cannot be read this way."""
+    for line in text.splitlines():
+        if line.lstrip().startswith("#") or _PLAIN_DEFAULT_PROVIDER.fullmatch(line):
+            continue
+        found = _ROUTE_KEY_IN_LINE.search(line)
+        if found:
+            return found.group(1)
+        if re.match(r"[^=]*\\[uUx]", line):
+            raise ValueError("escaped key")
+    return ""
+
+
 def verify_codex(cfg: Mapping[str, object], run: Callable[[Sequence[str], float], Tuple[int, str]] = _run_status,
                  env: Optional[Mapping[str, str]] = None, auth_path: Optional[str] = None,
                  now: Optional[float] = None) -> BillingVerdict:
@@ -317,6 +421,9 @@ def verify_codex(cfg: Mapping[str, object], run: Callable[[Sequence[str], float]
         return _unverified("codex", "auth_method_not_subscription:" + mode, mode, now)
     if auth.get("OPENAI_API_KEY"):
         return _unverified("codex", "api_key_fallback_in_auth_file", mode, now)
+    reason = _codex_route_problem(cfg, auth_file.parent)
+    if reason:
+        return _unverified("codex", reason, mode, now)
 
     return _status_probe("codex", [str(cfg.get("bin", "codex")), "login", "status"], run, mode, now,
                          lambda code, output: _codex_status_verdict(code, output, mode, now))

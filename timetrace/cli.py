@@ -956,8 +956,9 @@ def _billing_login_label(details: Dict[str, Any]) -> str:
     if reason in ("auth_method_not_subscription:unknown", "api_provider_not_first_party:unknown"):
         return "无法核验"
     if reason.startswith(("auth_method_not_subscription:", "api_provider_not_first_party:",
-                          "api_key_fallback_in_env:", "api_key_fallback_in_settings:")) or reason in (
-                              "api_key_helper_configured", "api_key_fallback_in_auth_file"):
+                          "api_key_fallback_in_env:", "api_key_fallback_in_settings:",
+                          "codex_config_reroute:")) or reason in (
+                              "api_key_helper_configured", "api_key_fallback_in_auth_file", "codex_args_reroute"):
         return "计费方式不符"
     return "无法核验"
 
@@ -971,6 +972,8 @@ def _tool_recovery(name: str, binary: str, details: Dict[str, Any]) -> List[str]
         "api_key_helper_configured": "请手动检查 Claude settings.json 的 apiKeyHelper，避免按量计费",
         "api_key_fallback_in_auth_file": "请手动检查 Codex auth.json 中的 OPENAI_API_KEY，避免 API key 计费",
         "settings_unreadable": "无法读取 Claude settings.json；请手动检查文件权限和 JSON 格式",
+        "codex_args_reroute": "TimeTrace 配置的 codex.extra_args 会让 Codex 改用别的模型通道，无法保证只用订阅额度；请手动移除相关参数",
+        "codex_config_unreadable": "无法读取 Codex config.toml；请手动检查文件权限和 TOML 格式",
         "auth_file_unreadable": "无法读取 Codex auth.json；请手动检查文件权限和 JSON 格式",
         "subscription_unknown": "工具未报告订阅套餐；请核对账号的订阅状态",
         "auth_method_not_subscription:unknown": "工具未报告认证方式；请核对登录状态输出",
@@ -985,6 +988,9 @@ def _tool_recovery(name: str, binary: str, details: Dict[str, Any]) -> List[str]
         explanation = "存在 API key 或按量端点路径；请手动检查启动 Runner 的环境变量 %s" % reason.split(":", 1)[1]
     elif reason.startswith("api_key_fallback_in_settings:"):
         explanation = "存在 API key 或按量端点路径；请手动检查 Claude settings.json 的 env.%s" % reason.split(":", 1)[1]
+    elif reason.startswith("codex_config_reroute:"):
+        explanation = ("Codex 的请求被改到别的地址或模型通道，无法保证只用订阅额度；请手动检查 Codex config.toml 的 %s"
+                       "（默认在 ~/.codex，也可能在 /etc/codex 或 -p 指定的配置里），改回 ChatGPT 直连" % reason.split(":", 1)[1])
     elif reason.startswith("auth_status_unavailable:"):
         explanation = "登录状态命令执行失败，不能据此断定未登录或过期；请先查看具体错误"
     lines = ["  登录诊断: %s（%s）" % (label, explanation)]
