@@ -10,7 +10,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from timetrace import hooks, inheritance, limits, prerequisites, worktree
 from timetrace.db import Database
 from timetrace.dispatch import (DispatchDenied, LockBusy, SlotLimits, ToolSlotBusy, acquire_job_slots, UnclearedOwner, adapter_dispatch_problem,
-                           enforce_spawn_authority, spawn_authority)
+                           enforce_spawn_authority, live_dispatch_problem, spawn_authority)
 from timetrace.models import (BLOCKED, DONE, EV_CIRCUIT_OPEN, EV_HOOK_REJECTED, EV_SAMPLE_FAILURE,
                          EV_TASK_BLOCKED, EV_TASK_DONE, EV_TASK_FAILED, EV_TASK_INTERRUPTED, EV_TASK_RESUMED,
                          EV_TASK_WAITING, EV_TOOL_SWITCHED, EV_WINDOW_RESET, FAILED, PENDING, RUNNABLE,
@@ -404,7 +404,7 @@ def _dispatch_locked(db: Database, adapter: Any, tool: str, task: Dict[str, Any]
             # Follow-up generation also resumes the provider session. Keep the
             # same live guard at its Popen boundary; hooks record any denial.
             try:
-                with spawn_authority(lambda: adapter_dispatch_problem(adapter, True)):
+                with spawn_authority(lambda: live_dispatch_problem(adapter, True)):
                     hook_runner(db, adapter, fresh, home, cfg, ended, hook_log, **extra)
             except ToolExitUnconfirmed as exc:  # the task itself is done; the hook's tool may still be running
                 try:
@@ -498,7 +498,7 @@ def _start_authority(db: Database, adapter: Any, resuming: bool, task_id: int) -
     after the worktree, the claim and whatever the adapter prepares, so nothing decided earlier can stand in for
     it. Same thread as the adapter, so it uses the scheduler's connection. Empty text: allowed."""
     def check() -> str:
-        return adapter_dispatch_problem(adapter, resuming) or _prerequisite_problem(db, task_id)
+        return live_dispatch_problem(adapter, resuming) or _prerequisite_problem(db, task_id)
     return check
 
 

@@ -490,7 +490,7 @@ Runner 只在「运行任务不可能产生新增费用」时才派发。这不�
 | 工具 | 通过条件 | 实现 |
 | --- | --- | --- |
 | Claude Code | `claude auth status` 报告 `loggedIn=true`、`authMethod=claude.ai`、`apiProvider=firstParty` 且有 `subscriptionType` | `timetrace/billing.py: verify_claude` |
-| Codex | `codex login status` 报告 `Logged in using ChatGPT`，且 `~/.codex/auth.json` 的 `auth_mode=chatgpt`、无 `OPENAI_API_KEY`，且 `config.toml` 没有把请求改到别处 | `timetrace/billing.py: verify_codex` |
+| Codex | `codex login status` 报告 `Logged in using ChatGPT`，且 `~/.codex/auth.json` 没有写明别的 `auth_mode`、无 `OPENAI_API_KEY`，且 `config.toml` 没有把请求改到别处 | `timetrace/billing.py: verify_codex` |
 | Gemini CLI（ACP） | 永不通过（`gemini_billing_unverifiable`），待真实安装审计 | `timetrace/adapters/gemini.py` |
 | Cursor（ACP） | 永不通过（`cursor_billing_unverifiable`） | `timetrace/adapters/cursor.py` |
 
@@ -500,8 +500,8 @@ Runner 只在「运行任务不可能产生新增费用」时才派发。这不�
   Claude 的 `settings.json` 里不能有 `apiKeyHelper` 或上述 `env`。
   Codex 的 `config.toml`（`$CODEX_HOME`、`/etc/codex`，以及 `-p` 指定的配置）里不能用 `openai_base_url`、`chatgpt_base_url` 或 `model_provider`
   把请求改到 OpenAI 以外（例如 magpie 这类本机网关），`codex.extra_args` 里也不能；这时 `codex login status` 仍会显示已用 ChatGPT 登录。
-  只定义而没有选用的 `[model_providers.x]` 不受影响。Python 3.11 以下没有 TOML 解析器，只要非注释行出现这些设置就不通过。
-- 无论核验结果如何，启动工具进程时这些变量都会从子进程环境中剔除，订阅工具不可能悄悄切到按量计费。
+  只定义而没有选用的 `[model_providers.x]` 不受影响，但在别的 provider 上开始的会话不能续接。
+- 无论核验结果如何，启动工具进程时这些变量都会从子进程环境中剔除，订阅工具不会经由它们切到按量计费。
 
 核验通过时 adapter 的 `can_enforce_zero_spend` 为 true；否则为 false 并带机器可读原因
 （`not_logged_in`、`auth_method_not_subscription:<x>`、`api_key_fallback_in_env:<VAR>` 等），

@@ -31,13 +31,16 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
 try:
     import tomllib
-except ImportError:  # Python 3.9 and 3.10
-    tomllib = None
+except ImportError:  # Python 3.9 and 3.10: the same parser as a dependency (setup.cfg)
+    try:
+        import tomli as tomllib
+    except ImportError:
+        tomllib = None
 
 # Environment variables through which each CLI could bill an API key or route to
 # a metered endpoint. Removing them from the dispatched process closes the
@@ -311,30 +314,40 @@ def _claude_status_verdict(code: int, output: str, now: float) -> BillingVerdict
 CODEX_SYSTEM_CONFIGS = (Path("/etc/codex/config.toml"), Path("/etc/codex/managed_config.toml"))
 
 
+# Options that hand the run to another provider or another machine, whose login `codex login status` says nothing about.
+_CODEX_ELSEWHERE_OPTIONS = ("--oss", "--remote", "--cloud")
+
+
 def _codex_route_problem(cfg: Mapping[str, object], home: Path) -> str:
     """Why a dispatched `codex` might not send its requests to OpenAI on the ChatGPT login, or "".
 
     `codex login status` answers "Logged in using ChatGPT" whatever the configuration says, while `openai_base_url`
     or `model_provider` sends every model request somewhere else (a local gateway such as magpie, which may hold
     metered keys). `chatgpt_base_url` moves the account requests Codex asks how to route a workspace. A
-    [model_providers.x] table nothing selects changes nothing, and Codex ignores all of these keys in a project's own
-    .codex/config.toml. Values are never put in the reason: an address may carry a credential."""
-    files = [*CODEX_SYSTEM_CONFIGS, home / "config.toml"]
+    [model_providers.x] table nothing selects changes nothing for a new run (a thread started on it is refused by the
+    provider the adapter names, see adapters/codex.py). Values are never put in the reason: an address may carry a
+    credential."""
+    if not home.is_absolute():
+        # Codex would read a relative CODEX_HOME from the task's directory, not from this one.
+        return "codex_config_unreadable"
     args = cfg.get("extra_args") or []
     if not isinstance(args, (list, tuple)):
         return "codex_args_reroute"
-    args = [str(arg) for arg in args]
-    for index, arg in enumerate(args):
-        if arg == "--oss" or any(key in arg for key in CODEX_ROUTE_KEYS):
+    profiles: List[str] = []
+    remaining = iter([str(arg) for arg in args])
+    for arg in remaining:
+        if arg.split("=", 1)[0] in _CODEX_ELSEWHERE_OPTIONS:
             return "codex_args_reroute"
-        # `-p NAME` layers $CODEX_HOME/NAME.config.toml on top of config.toml.
-        match = re.fullmatch(r"(?:-p|--profile)(?:=?(.+))?", arg, re.DOTALL)
-        if match:
-            name = match.group(1) or (args[index + 1] if index + 1 < len(args) else "")
-            if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+        override = _option_value(arg, remaining, "-c", "--config")
+        if override is not None and _codex_override_reroutes(override):
+            return "codex_args_reroute"
+        profile = _option_value(arg, remaining, "-p", "--profile")
+        if profile is not None:
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", profile):
                 return "codex_args_reroute"
-            files.append(home / (name + ".config.toml"))
-    for path in files:
+            profiles.append(profile)
+    # `-p NAME` layers $CODEX_HOME/NAME.config.toml on top of config.toml.
+    for path in [*CODEX_SYSTEM_CONFIGS, home / "config.toml", *(home / (name + ".config.toml") for name in profiles)]:
         try:
             text = path.read_text(encoding="utf-8")
         except FileNotFoundError:
@@ -342,24 +355,50 @@ def _codex_route_problem(cfg: Mapping[str, object], home: Path) -> str:
         except (OSError, ValueError):
             return "codex_config_unreadable"
         try:
-            key = _codex_route_key(text)
-        except ValueError:  # includes tomllib.TOMLDecodeError
+            key = _codex_route_key(text, profiles)
+        except (ValueError, RecursionError):  # not TOML, or nested beyond what the parser follows
             return "codex_config_unreadable"
         if key:
             return "codex_config_reroute:" + key
     return ""
 
 
-def _codex_route_key(text: str) -> str:
+def _option_value(arg: str, remaining: Iterator[str], short: str, long: str) -> Optional[str]:
+    """The value of this option when `arg` is it (taking the next argument if needed), else None."""
+    if arg in (short, long):
+        return next(remaining, "")
+    if arg.startswith(long + "="):
+        return arg[len(long) + 1:]
+    if arg.startswith(short) and not arg.startswith("--"):
+        value = arg[len(short):]
+        return value[1:] if value.startswith("=") else value
+    return None
+
+
+def _codex_override_reroutes(override: str) -> bool:
+    """Whether a `-c key=value` sets where requests go. The value is TOML, or plain text when it does not parse."""
+    key, _, value = override.partition("=")
+    key = re.sub(r"[\s\"']", "", key)
+    if "\\" in key or key == "profile":
+        return True
+    if key.startswith("profiles."):
+        key = key.rsplit(".", 1)[-1]
+    if key not in CODEX_ROUTE_KEYS:
+        return False
+    return not _codex_default_route(key, value.strip().strip("\"'"))
+
+
+def _codex_route_key(text: str, profiles: Sequence[str] = ()) -> str:
     """The setting in this config.toml that takes requests off OpenAI's own endpoints, or ""."""
     if tomllib is None:
-        return _codex_route_key_by_line(text)
+        raise ValueError("no TOML parser")
     config = tomllib.loads(text)
-    tables: List[Mapping[str, object]] = [config]
-    # Older Codex versions: `profile = "x"` selects [profiles.x]. Current ones refuse to start with it.
-    profiles = config.get("profiles")
-    if isinstance(profiles, dict) and "profile" in config:
-        tables += [table for table in profiles.values() if isinstance(table, dict)]
+    tables = [config]
+    # Older Codex versions: `profile = "x"` or `-p x` selects [profiles.x]. Current ones refuse to start with it.
+    legacy = config.get("profiles")
+    if isinstance(legacy, dict):
+        tables += [legacy[name] for name in [config.get("profile"), *profiles]
+                   if isinstance(name, str) and isinstance(legacy.get(name), dict)]
     for table in tables:
         for key in CODEX_ROUTE_KEYS:
             if key in table and not _codex_default_route(key, table[key]):
@@ -368,10 +407,10 @@ def _codex_route_key(text: str) -> str:
 
 
 def _codex_default_route(key: str, value: object) -> bool:
-    if value == "":  # Codex reads an empty address as not set
-        return key != "model_provider"
     if key == "model_provider":
         return value == "openai"
+    if value == "":  # Codex reads an empty address as not set
+        return True
     if key == "chatgpt_base_url" and isinstance(value, str):
         try:
             url = urlsplit(value)
@@ -379,24 +418,6 @@ def _codex_default_route(key: str, value: object) -> bool:
         except ValueError:
             return False
     return False
-
-
-_ROUTE_KEY_IN_LINE = re.compile(r"(openai_base_url|chatgpt_base_url|model_provider)(?!s)")
-_PLAIN_DEFAULT_PROVIDER = re.compile(r"""\s*model_provider\s*=\s*["']openai["']\s*(?:#.*)?""")
-
-
-def _codex_route_key_by_line(text: str) -> str:
-    """Without a TOML parser (Python before 3.11): any mention of a route setting outside a comment line counts, also
-    one a parser would find harmless. A key spelled with escapes cannot be read this way."""
-    for line in text.splitlines():
-        if line.lstrip().startswith("#") or _PLAIN_DEFAULT_PROVIDER.fullmatch(line):
-            continue
-        found = _ROUTE_KEY_IN_LINE.search(line)
-        if found:
-            return found.group(1)
-        if re.match(r"[^=]*\\[uUx]", line):
-            raise ValueError("escaped key")
-    return ""
 
 
 def verify_codex(cfg: Mapping[str, object], run: Callable[[Sequence[str], float], Tuple[int, str]] = _run_status,
@@ -408,14 +429,15 @@ def verify_codex(cfg: Mapping[str, object], run: Callable[[Sequence[str], float]
     if reason:
         return _unverified("codex", reason, "", now)
 
-    auth_file = Path(auth_path or (Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")) / "auth.json"))
+    auth_file = Path(auth_path or (Path(env.get("CODEX_HOME") or (Path.home() / ".codex")) / "auth.json"))
     auth: Dict[str, object] = {}
-    if auth_file.exists():
-        try:
-            loaded = json.loads(auth_file.read_text(encoding="utf-8"))
-            auth = loaded if isinstance(loaded, dict) else {}
-        except (OSError, ValueError):
-            return _unverified("codex", "auth_file_unreadable", "", now)
+    try:
+        loaded = json.loads(auth_file.read_text(encoding="utf-8"))
+        auth = loaded if isinstance(loaded, dict) else {}
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, RecursionError):
+        return _unverified("codex", "auth_file_unreadable", "", now)
     mode = str(auth.get("auth_mode") or "")
     if mode and mode != "chatgpt":
         return _unverified("codex", "auth_method_not_subscription:" + mode, mode, now)
@@ -425,8 +447,14 @@ def verify_codex(cfg: Mapping[str, object], run: Callable[[Sequence[str], float]
     if reason:
         return _unverified("codex", reason, mode, now)
 
-    return _status_probe("codex", [str(cfg.get("bin", "codex")), "login", "status"], run, mode, now,
-                         lambda code, output: _codex_status_verdict(code, output, mode, now))
+    verdict = _status_probe("codex", [str(cfg.get("bin", "codex")), "login", "status"], run, mode, now,
+                            lambda code, output: _codex_status_verdict(code, output, mode, now))
+    if verdict.verified:
+        # The status command can take a minute on a loaded Mac: what was read before it may have changed.
+        reason = _codex_route_problem(cfg, auth_file.parent)
+        if reason:
+            return replace(verdict, verified=False, reason=reason)
+    return verdict
 
 
 def _codex_status_verdict(code: int, output: str, mode: str, now: float) -> BillingVerdict:

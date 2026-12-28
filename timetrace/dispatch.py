@@ -67,6 +67,18 @@ def adapter_dispatch_problem(adapter: Any, resuming: bool = False) -> str:
     return ""
 
 
+def live_dispatch_problem(adapter: Any, resuming: bool = False) -> str:
+    """adapter_dispatch_problem at the boundary where a tool is about to start: the billing check is made again first,
+    so a login or configuration changed since the cached answer closes the gate."""
+    verdict = getattr(getattr(adapter, "billing", None), "verdict", None)
+    if callable(verdict):
+        try:
+            verdict(force=True)  # cached by the verifier, which the capabilities below read
+        except Exception:
+            return "billing_unverified"
+    return adapter_dispatch_problem(adapter, resuming)
+
+
 class DispatchDenied(RuntimeError):
     """Authority changed before the actual OS process creation."""
 

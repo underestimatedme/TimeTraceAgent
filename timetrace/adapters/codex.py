@@ -213,6 +213,12 @@ def _network_profile(domains: List[str], add_dirs: Optional[List[str]]) -> List[
     return [part for override in overrides for part in ("-c", override)]
 
 
+# Every `codex exec` names OpenAI as its provider. Codex keeps the provider a thread was started on, also after the
+# configuration stopped naming it, and `codex login status` cannot tell: with this, Codex refuses to resume a thread
+# started on another provider (a gateway) instead of sending to it.
+_OPENAI_PROVIDER = ["-c", 'model_provider="openai"']
+
+
 def build_cmd(cfg: Dict[str, Any], prompt: str, cwd: str, resume: Optional[str] = None,
               last_msg_file: Optional[str] = None, add_dirs: Optional[List[str]] = None,
               mcp: Optional[McpAccess] = None) -> List[str]:
@@ -221,7 +227,7 @@ def build_cmd(cfg: Dict[str, Any], prompt: str, cwd: str, resume: Optional[str] 
     cmd = [cfg.get("bin", "codex"), "exec"]
     if resume:
         cmd += ["resume", resume]
-    cmd += ["--json", "--skip-git-repo-check"]
+    cmd += ["--json", "--skip-git-repo-check"] + _OPENAI_PROVIDER
     if domains:
         if not resume:
             cmd += ["-C", cwd]
@@ -269,7 +275,7 @@ def build_chat_cmd(cfg: Dict[str, Any], prompt: str, cwd: str, resume: Optional[
     cmd = [cfg.get("bin", "codex"), "exec"]
     if resume:
         cmd += ["resume", resume]
-    cmd += ["--json", "--skip-git-repo-check"]
+    cmd += ["--json", "--skip-git-repo-check"] + _OPENAI_PROVIDER
     if not resume:
         cmd += ["-s", "read-only", "-C", cwd]
     cmd += ["-c", "sandbox_mode=%s" % json.dumps("read-only")]
@@ -292,7 +298,7 @@ def build_folder_cmd(cfg: Dict[str, Any], prompt: str, cwd: str, resume: Optiona
     cmd = [cfg.get("bin", "codex"), "exec"]
     if resume:
         cmd += ["resume", resume]
-    cmd += ["--json", "--skip-git-repo-check"]
+    cmd += ["--json", "--skip-git-repo-check"] + _OPENAI_PROVIDER
     if not resume:
         cmd += ["-s", "workspace-write", "-C", cwd]
     cmd += ["-c", "sandbox_mode=%s" % json.dumps("workspace-write")]

@@ -11,7 +11,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from timetrace import billing
+from timetrace import billing, scheduler
+from timetrace.adapters.codex import CodexAdapter
 
 SYSTEM_CONFIGS = billing.CODEX_SYSTEM_CONFIGS
 
@@ -240,12 +241,6 @@ class CodexRerouteTest(unittest.TestCase):
         self.assertEqual(len(run.calls), 1 if verdict.verified else 0)
         return verdict.reason
 
-    def both_readers(self):
-        """With the TOML parser (when this Python has one) and with the reader used before Python 3.11."""
-        for parser in {id(p): p for p in (billing.tomllib, None)}.values():
-            with patch.object(billing, "tomllib", parser), self.subTest(parser=bool(parser)):
-                yield parser
-
     def test_other_endpoint_or_provider_blocks(self):
         cases = (
             ("openai_base_url = %s\n" % self.GATEWAY, "openai_base_url"),
@@ -254,30 +249,32 @@ class CodexRerouteTest(unittest.TestCase):
             ('model = "gpt-6.1-sol"\nmodel_provider = "magpie"  # gateway\n' + self.TABLE, "model_provider"),
             ('profile = "m"\n[profiles.m]\nmodel_provider = "magpie"\n' + self.TABLE, "model_provider"),
         )
-        for _ in self.both_readers():
-            for config, key in cases:
-                with self.subTest(config=config):
-                    self.assertEqual(self.reason(config), "codex_config_reroute:" + key)
+        for config, key in cases:
+            with self.subTest(config=config):
+                self.assertEqual(self.reason(config), "codex_config_reroute:" + key)
 
     def test_configuration_that_does_not_reroute_stays_verified(self):
         cases = ("", 'model = "gpt-6.1-sol"\n[projects."/work"]\ntrust_level = "trusted"\n', self.TABLE,
                  'model_provider = "openai"  # default\n' + self.TABLE,
                  "# openai_base_url = %s\n" % self.GATEWAY)
-        for _ in self.both_readers():
-            for config in cases:
-                with self.subTest(config=config):
-                    self.assertEqual(self.reason(config), "")
+        for config in cases:
+            with self.subTest(config=config):
+                self.assertEqual(self.reason(config), "")
 
-    @unittest.skipIf(billing.tomllib is None, "needs a TOML parser")
-    def test_the_parser_tells_harmless_mentions_apart(self):
+    def test_harmless_mentions_are_told_apart(self):
         for config in ('openai_base_url = ""\n', 'chatgpt_base_url = "https://chatgpt.com/backend-api/"\n',
                        'developer_instructions = """\nnever set\nopenai_base_url = "x"\n"""\n',
                        '[mcp_servers.x.env]\nopenai_base_url = "x"\n',
-                       '[profiles.m]\nmodel_provider = "magpie"\n'):
+                       '"model_provider" = "openai"\n', 'model = "x" # openai_base_url\n',
+                       '[profiles.m]\nmodel_provider = "magpie"\n',
+                       'profile = "safe"\n[profiles.safe]\nmodel_provider = "openai"\n'
+                       '[profiles.other]\nmodel_provider = "magpie"\n'):
             with self.subTest(config=config):
                 self.assertEqual(self.reason(config), "")
         self.assertEqual(self.reason('"openai\\u005fbase_url" = %s\n' % self.GATEWAY),
                          "codex_config_reroute:openai_base_url")
+        self.assertEqual(self.reason('profiles = {m = {"model\\u005fprovider" = "magpie"}}\nprofile = "m"\n'),
+                         "codex_config_reroute:model_provider")
 
     def test_only_the_official_chatgpt_address_is_the_default(self):
         for value in ("http://chatgpt.com/backend-api/", "https://chatgpt.com.example.invalid/", "https://u@chatgpt.com/",
@@ -286,9 +283,10 @@ class CodexRerouteTest(unittest.TestCase):
                 self.assertEqual(self.reason("chatgpt_base_url = %s\n" % json.dumps(value)),
                                  "codex_config_reroute:chatgpt_base_url")
 
-    def test_without_a_parser_an_escaped_key_is_not_verified(self):
+    def test_without_a_parser_a_configuration_is_not_verified(self):
         with patch.object(billing, "tomllib", None):
-            self.assertEqual(self.reason('"openai\\u005fbase_url" = %s\n' % self.GATEWAY), "codex_config_unreadable")
+            self.assertEqual(self.reason(), "")  # nothing to read
+            self.assertEqual(self.reason('model = "gpt-6.1-sol"\n'), "codex_config_unreadable")
 
     def test_unreadable_configuration_is_not_verified(self):
         (self.home / "config.toml").write_bytes(b"\xff\xfe")
@@ -297,9 +295,27 @@ class CodexRerouteTest(unittest.TestCase):
         (self.home / "config.toml").mkdir()
         self.assertEqual(self.reason(), "codex_config_unreadable")
 
-    @unittest.skipIf(billing.tomllib is None, "needs a TOML parser")
     def test_malformed_configuration_is_not_verified(self):
-        self.assertEqual(self.reason("model = \n"), "codex_config_unreadable")
+        for config in ("model = \n", "x = " + "[" * 5000 + "]" * 5000):
+            with self.subTest(config=config[:20]):
+                self.assertEqual(self.reason(config), "codex_config_unreadable")
+
+    def test_an_unreadable_auth_file_is_a_reason_not_an_exception(self):
+        with patch.object(Path, "read_text", side_effect=PermissionError):
+            self.assertEqual(self.reason(), "auth_file_unreadable")
+
+    def test_a_relative_codex_home_is_not_verified(self):
+        # Codex would resolve it in the task's directory, where another config.toml may be.
+        run = runner({"login status": (0, "Logged in using ChatGPT\n")})
+        verdict = billing.verify_codex({"bin": "codex"}, run=run, env={"CODEX_HOME": "relative"}, now=1.0)
+        self.assertEqual((verdict.verified, verdict.reason, run.calls), (False, "codex_config_unreadable", []))
+
+    def test_a_reroute_written_while_the_status_command_runs_blocks(self):
+        def run(cmd, timeout):
+            (self.home / "config.toml").write_text("openai_base_url = %s\n" % self.GATEWAY)
+            return 0, "Logged in using ChatGPT\n"
+        verdict = billing.verify_codex({"bin": "codex"}, run=run, env={}, auth_path=str(self.home / "auth.json"), now=1.0)
+        self.assertEqual((verdict.verified, verdict.reason), (False, "codex_config_reroute:openai_base_url"))
 
     def test_system_configuration_is_read_too(self):
         self.assertEqual([str(path) for path in SYSTEM_CONFIGS],
@@ -312,10 +328,17 @@ class CodexRerouteTest(unittest.TestCase):
 
     def test_extra_arguments_that_reroute_block(self):
         for args in (["-c", "openai_base_url=" + self.GATEWAY], ["-copenai_base_url=x"], ["--config=model_provider=x"],
-                     ["--config", "chatgpt_base_url=x"], ["--oss"], ["-p"], ["-p", "../elsewhere"]):
+                     ["--config", "chatgpt_base_url=x"], ["--oss"], ["-p"], ["-p", "../elsewhere"],
+                     ["--remote", "ws://127.0.0.1:9"], ["--remote=ws://127.0.0.1:9"], ["--cloud"],
+                     ["-c", 'model_provider="openai"', "-c", 'model_provider="magpie"'], ["-c", "profile=m"],
+                     ["-c", 'profiles.m.model_provider="magpie"'], ["-c", '"model\\u005fprovider"="magpie"']):
             with self.subTest(args=args):
                 self.assertEqual(self.reason(extra_args=args), "codex_args_reroute")
-        self.assertEqual(self.reason(extra_args=["-c", 'model_reasoning_effort="high"', "--ignore-rules"]), "")
+        for args in (["-c", 'model_reasoning_effort="high"', "--ignore-rules"], ["-c", 'model_provider="openai"'],
+                     ["-c", "model_provider=openai"], ["-c", 'model_providers.magpie.name="magpie"'],
+                     ["-c", 'developer_instructions="never set openai_base_url=x"']):
+            with self.subTest(args=args):
+                self.assertEqual(self.reason(extra_args=args), "")
 
     def test_a_selected_profile_file_is_read(self):
         self.reason("openai_base_url = %s\n" % self.GATEWAY, name="gateway.config.toml")
@@ -325,6 +348,9 @@ class CodexRerouteTest(unittest.TestCase):
             with self.subTest(args=args):
                 self.assertEqual(self.reason(extra_args=args), "codex_config_reroute:openai_base_url")
         self.assertEqual(self.reason(extra_args=["-p", "deep"]), "")
+        # An older Codex reads the name as a table of config.toml.
+        self.assertEqual(self.reason('[profiles.deep]\nmodel_provider = "magpie"\n', extra_args=["-p", "deep"]),
+                         "codex_config_reroute:model_provider")
 
     def test_the_log_names_the_setting_and_never_its_value(self):
         verdict = billing.BillingVerdict("codex", False, "codex_config_reroute:openai_base_url", "chatgpt", 1.0)
@@ -332,16 +358,27 @@ class CodexRerouteTest(unittest.TestCase):
         odd = billing.BillingVerdict("codex", False, "codex_config_reroute:http://user:pw@host", "chatgpt", 1.0)
         self.assertEqual(billing.log_summary(odd), "codex_config_reroute")
 
-    def test_a_reroute_added_later_ends_the_verified_answer(self):
-        # The gate asks again right before a spawn, and renewals of a running process may not reuse the old answer.
+    def verifier(self):
         run = runner({"login status": (0, "Logged in using ChatGPT\n")})
-        verifier = billing.BillingVerifier(lambda now: billing.verify_codex(
+        return billing.BillingVerifier(lambda now: billing.verify_codex(
             {"bin": "codex"}, run=run, env={}, auth_path=str(self.home / "auth.json"), now=now))
+
+    def test_a_reroute_added_later_ends_the_verified_answer(self):
+        verifier = self.verifier()
         self.assertTrue(verifier.verdict(force=True).verified)
         (self.home / "config.toml").write_text("openai_base_url = %s\n" % self.GATEWAY)
         with billing.reuse_recent_answer():
             self.assertFalse(verifier.verdict(force=True).verified)
         self.assertFalse(verifier.verdict().verified)
+
+    def test_the_local_queue_checks_again_where_the_tool_starts(self):
+        # The answer cached for capabilities() is up to five minutes old; the start boundary must not stand on it.
+        adapter = CodexAdapter({"bin": "codex"}, billing=self.verifier())
+        authority = scheduler._start_authority(None, adapter, False, 1)
+        with patch.object(scheduler, "_prerequisite_problem", return_value=""):
+            self.assertEqual(authority(), "")
+            (self.home / "config.toml").write_text("openai_base_url = %s\n" % self.GATEWAY)
+            self.assertEqual(authority(), "billing_unverified")
 
 
 class VerifierCacheTest(unittest.TestCase):
