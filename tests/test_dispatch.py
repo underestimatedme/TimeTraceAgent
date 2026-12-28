@@ -3,10 +3,12 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
 
+from timetrace import dispatch
 from timetrace.dispatch import (
     DispatchGate,
     FileLock,
@@ -54,6 +56,23 @@ class DispatchGateTest(unittest.TestCase):
         for value in ("false", "true", 1, [True]):
             with self.subTest(value=value):
                 self.assertFalse(adapter_zero_spend_verified(Adapter(value)))
+
+
+class SpawnAuthorityTest(unittest.TestCase):
+    def test_a_stop_during_the_check_prevents_the_start(self):
+        # The live billing check runs a status command; what it answers must not outrank a stop that came meanwhile.
+        cancel = threading.Event()
+
+        def check():
+            cancel.set()
+            return ""
+        with dispatch.spawn_authority(check), self.assertRaises(dispatch.DispatchDenied) as denied:
+            dispatch.enforce_spawn_authority(cancel)
+        self.assertEqual(str(denied.exception), "cancelled")
+
+    def test_an_allowed_start_goes_through(self):
+        with dispatch.spawn_authority(lambda: ""):
+            dispatch.enforce_spawn_authority(threading.Event())
 
 
 class FileLockTest(unittest.TestCase):

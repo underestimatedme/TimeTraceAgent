@@ -277,6 +277,8 @@ class ToolRecoveryTest(unittest.TestCase):
                  ("claude", "api_key_fallback_in_settings:ANTHROPIC_AUTH_TOKEN", "settings.json"),
                  ("claude", "api_key_helper_configured", "apiKeyHelper"),
                  ("codex", "api_key_fallback_in_auth_file", "auth.json"),
+                 ("codex", "codex_config_reroute:openai_base_url", "config.toml 的 openai_base_url"),
+                 ("codex", "codex_args_reroute", "codex.extra_args"),
                  ("claude", "api_provider_not_first_party:bedrock", "第三方"))
         for name, reason, source in cases:
             with self.subTest(reason=reason):
@@ -291,7 +293,8 @@ class ToolRecoveryTest(unittest.TestCase):
         for name in ("claude", "codex"):
             for reason in ("auth_status_unavailable:TimeoutExpired", "auth_status_unavailable:FileNotFoundError",
                            "auth_status_unparseable", "subscription_unknown", "settings_unreadable",
-                           "auth_file_unreadable", "auth_method_not_subscription:unknown",
+                           "auth_file_unreadable", "codex_config_unreadable",
+                           "auth_method_not_subscription:unknown",
                            "api_provider_not_first_party:unknown", "check_failed:OSError", "future_reason", ""):
                 with self.subTest(name=name, reason=reason):
                     out = self.check(name, reason)

@@ -86,6 +86,15 @@ class ParseExecTest(unittest.TestCase):
 class BuildCmdTest(unittest.TestCase):
     cfg = {"bin": "codex", "sandbox": "workspace-write", "model": None, "extra_args": []}
 
+    def test_every_exec_names_openai_as_the_provider(self):
+        # Observed with codex-cli 0.180.0-alpha.5.1: a thread started on a gateway keeps sending there when resumed,
+        # whatever config.toml says by then; with the provider named, Codex refuses to resume it.
+        for build in (codex.build_cmd, codex.build_chat_cmd, codex.build_folder_cmd):
+            for resume in (None, "tid"):
+                with self.subTest(build=build.__name__, resume=resume):
+                    cmd = build(self.cfg, "go", "/wt", resume=resume)
+                    self.assertEqual(cmd[cmd.index('model_provider="openai"') - 1], "-c")
+
     def test_start(self):
         cmd = codex.build_cmd(self.cfg, "do it", "/wt", last_msg_file="/log.last.md")
         self.assertEqual(cmd[:2], ["codex", "exec"])
